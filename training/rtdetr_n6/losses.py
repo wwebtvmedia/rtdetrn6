@@ -82,6 +82,7 @@ class HungarianMatcher(nn.Module):
         targets: List[Dict[str, torch.Tensor]],
     ) -> List[Tuple[torch.Tensor, torch.Tensor]]:
         bsz, num_queries, _ = outputs["pred_logits"].shape
+        device = outputs["pred_logits"].device
         indices: List[Tuple[torch.Tensor, torch.Tensor]] = []
 
         out_prob = outputs["pred_logits"].sigmoid()     # [B, Q, C]
@@ -95,7 +96,10 @@ class HungarianMatcher(nn.Module):
             tgt_dvalid = targets[b]["obj_depth_valid"]  # bool mask
 
             if tgt_ids.numel() == 0:
-                indices.append((torch.empty(0, dtype=torch.int64), torch.empty(0, dtype=torch.int64)))
+                indices.append((
+                    torch.empty(0, dtype=torch.int64, device=device),
+                    torch.empty(0, dtype=torch.int64, device=device),
+                ))
                 continue
 
             # Focal classification cost
@@ -123,9 +127,10 @@ class HungarianMatcher(nn.Module):
             )
             C = C.nan_to_num(nan=1e4, posinf=1e4, neginf=-1e4).cpu().numpy()
             row_ind, col_ind = linear_sum_assignment(C)
-            indices.append(
-                (torch.as_tensor(row_ind, dtype=torch.int64), torch.as_tensor(col_ind, dtype=torch.int64))
-            )
+            indices.append((
+                torch.as_tensor(row_ind, dtype=torch.int64, device=device),
+                torch.as_tensor(col_ind, dtype=torch.int64, device=device),
+            ))
 
         return indices
 
