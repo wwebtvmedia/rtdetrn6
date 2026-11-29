@@ -12,7 +12,12 @@
 #        STAI_DIR=/home/pc/sby/enhancedoptimaltransport/st_ai_output
 ##############################################################################
 
+APP_MODE  ?= rtdetr
+ifeq ($(APP_MODE),rtdetr)
+PROJECT   = rtdetr_n6_cam
+else
 PROJECT   = sb_display
+endif
 BUILD_DIR = build
 
 # ── Toolchain ──────────────────────────────────────────────────────────────
@@ -32,8 +37,11 @@ CMSIS_DIR  = $(STM32CUBE_DIR)/Drivers/CMSIS
 BSP_DIR    = $(STM32CUBE_DIR)/Drivers/BSP/STM32N6570-DK
 
 # ── ST.AI runtime (in ST Edge AI 4.0 install) ──────────────────────────────
-STAI_DIR  ?= $(abspath ../st_ai_output)
-STAI_RT    = /home/pc/opt/ST/STEdgeAI/4.0/Middlewares/ST/AI
+STAI_DIR        ?= $(abspath ../st_ai_output)
+RTDETR_STAI_DIR ?= $(abspath ../st_ai_output_rtdetr_n6)
+STAI_RT          = /home/pc/opt/ST/STEdgeAI/4.0/Middlewares/ST/AI
+ISP_DIR          = $(STM32CUBE_DIR)/Middlewares/ST/STM32_ISP_Library/isp
+ISP_EVISION_DIR  = $(STM32CUBE_DIR)/Middlewares/ST/STM32_ISP_Library/evision
 
 # ── Bug-report repro (FP32 Lite-runtime NaN bisection) ─────────────────────
 # REPRO_TEST=1 swaps the hybrid-generator app for a minimal app that runs
@@ -104,7 +112,34 @@ C_SRCS  = Core/Src/main.c
 C_SRCS += $(STM32CUBE_DIR)/Drivers/BSP/Components/mx66uw1g45g/mx66uw1g45g.c
 C_SRCS += $(STM32CUBE_DIR)/Drivers/BSP/Components/aps256xx/aps256xx.c
 
-ifeq ($(REPRO_TEST),1)
+ifeq ($(APP_MODE),rtdetr)
+# RT-DETR-N6 + Camera (IMX335/DCMIPP/ISP) + Shape Mask + Metric Depth build
+DEFS     += -DAPP_RTDETR_CAMERA
+INCLUDES += -IApp/fonts
+INCLUDES += -I$(RTDETR_STAI_DIR)
+INCLUDES += -I$(STM32CUBE_DIR)/Drivers/BSP/Components/imx335
+INCLUDES += -I$(ISP_DIR)/Inc
+INCLUDES += -I$(ISP_EVISION_DIR)/Inc
+
+C_SRCS   += App/app_rtdetr_camera.c
+C_SRCS   += App/fonts/font16.c
+C_SRCS   += App/ll_sw_inorm_fix.c
+EXTRA_LDFLAGS += -Wl,--wrap=ll_sw_forward_instance_normalization
+EXTRA_LIBS    += $(ISP_EVISION_DIR)/Lib/libn6-evision-st-ae_gcc.a $(ISP_EVISION_DIR)/Lib/libn6-evision-awb_gcc.a
+
+# ST Edge AI 4.0 generated RT-DETR-N6 Neural-ART NPU sources
+C_SRCS   += $(RTDETR_STAI_DIR)/rtdetr_n6.c
+C_SRCS   += $(RTDETR_STAI_DIR)/stai_rtdetr_n6.c
+
+# STM32N6570-DK Camera (DCMIPP + IMX335 + ST ISP Library)
+HAL_SRCS += stm32n6xx_hal_dcmipp.c
+BSP_SRCS += stm32n6570_discovery_camera.c
+C_SRCS   += $(STM32CUBE_DIR)/Drivers/BSP/Components/imx335/imx335.c
+C_SRCS   += $(STM32CUBE_DIR)/Drivers/BSP/Components/imx335/imx335_reg.c
+C_SRCS   += $(ISP_DIR)/Src/isp_algo.c
+C_SRCS   += $(ISP_DIR)/Src/isp_core.c
+C_SRCS   += $(ISP_DIR)/Src/isp_services.c
+else ifeq ($(REPRO_TEST),1)
 # Bisection build: minimal app that runs the repro variant.
 # REPRO_GEMMSKIP=1 selects the Workaround-A variant (Conv 1x1 rewritten
 # as Reshape -> Gemm -> Reshape); default uses the patched original with
@@ -213,11 +248,11 @@ HAL_SRCS += stm32n6xx_hal_tim_ex.c
 C_SRCS  += $(addprefix $(HAL_DIR)/Src/, $(HAL_SRCS))
 
 # BSP board support
-BSP_SRCS  = stm32n6570_discovery.c
+BSP_SRCS += stm32n6570_discovery.c
 BSP_SRCS += stm32n6570_discovery_lcd.c
 BSP_SRCS += stm32n6570_discovery_bus.c
 BSP_SRCS += stm32n6570_discovery_xspi.c
-C_SRCS  += $(addprefix $(BSP_DIR)/, $(BSP_SRCS))
+C_SRCS   += $(addprefix $(BSP_DIR)/, $(BSP_SRCS))
 
 # NPU ll_aton runtime C sources (needed by the atonn scheduler at runtime)
 NPU_RT_DIR = $(STAI_RT)/Npu/ll_aton
@@ -314,7 +349,7 @@ $(BUILD_DIR)/drift_%.o: drift_%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/$(PROJECT).elf: $(OBJS)
-	$(LD) $(MCU) -TLinker/STM32N6570_APP.ld -Wl,--gc-sections -Wl,-Map=$(BUILD_DIR)/$(PROJECT).map,--cref $(EXTRA_LDFLAGS) $(OBJS) $(STAI_LIB) -lm -lc -lnosys -o $@
+	$(LD) $(MCU) -TLinker/STM32N6570_APP.ld -Wl,--gc-sections -Wl,-Map=$(BUILD_DIR)/$(PROJECT).map,--cref $(EXTRA_LDFLAGS) $(OBJS) $(EXTRA_LIBS) $(STAI_LIB) -lm -lc -lnosys -o $@
 
 $(BUILD_DIR)/$(PROJECT).bin: $(BUILD_DIR)/$(PROJECT).elf
 	$(OBJCOPY) -O binary $< $@

@@ -1,26 +1,31 @@
 """
-robot_geometry.py — 3D Position & Grasp Projection for a Robot Arm from RT-DETR-N6-Depth.
+robot_geometry.py — 3D Position, Object Shape Mask, Orientation & Grasp Aperture
+                    for a Robot Arm from RT-DETR-N6-Depth (6-output NPU graph).
 
-Converts the 4 STM32N6 NPU output tensors:
-  - cls_logits: [C, H5, W5]
-  - boxes:      [4, H5, W5] (normalized cx, cy, w, h in [0, 1])
-  - obj_depth:  [2, H5, W5] (z_norm in (0, 1), log_sigma)
-  - depth_map:  [1, Hd, Wd] (dense z_norm in (0, 1))
+Converts the 6 STM32N6 NPU output tensors:
+  - cls_logits:  [C, H5, W5]
+  - boxes:       [4, H5, W5]  (normalized cx, cy, w, h in [0, 1])
+  - obj_depth:   [2, H5, W5]  (z_norm in (0, 1), log_sigma)
+  - depth_map:   [1, Hd, Wd]  (dense z_norm in (0, 1))
+  - mask_coeffs: [P, H5, W5]  (optional per-query prototype mask weights)
+  - mask_protos: [P, Hd, Wd]  (optional shared prototype shape basis)
 
-into calibrated 3D object targets for a robotic manipulator:
-  - Camera-frame 3D position (X_cam, Y_cam, Z_cam) in meters
-  - Robot-base-frame 3D position (X_base, Y_base, Z_base) in meters via T_base_cam (4x4)
-  - Estimated physical width & height (W_m, H_m) in meters for gripper opening width
-  - Depth uncertainty sigma_m in meters (for safety gating before robot motion)
+into calibrated 3D robot grasping targets:
+  - Pixel-accurate binary shape mask (64x64) inside the bounding box
+  - Exact mask centroid (cx_shape, cy_shape)
+  - Grasp orientation angle `grasp_angle_deg` (principal axis via 2nd-order moments PCA)
+  - Tight minor-axis gripper opening width `grip_width_m` in meters
+  - Foreground-only object metric depth `depth_m` (masked median fused with query depth)
+  - Camera-frame (X_c, Y_c, Z_c) & Robot-base-frame (X_base, Y_base, Z_base) in meters
 
-Also generates `robot_calib.h` for direct inclusion in STM32N6 C firmware so host
-and microcontroller compute bit-identical 3D coordinates.
+Also emits `robot_calib.h` for STM32N6 C firmware so PC and MCU compute identical 3D poses.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+import math
+from dataclasses import dataclass, field
+from typing import List, Optional, Tuple
 
 import numpy as np
 
@@ -35,7 +40,6 @@ class CameraIntrinsics:
     cy: float = 240.0
 
     def scaled_to(self, net_size: int) -> Tuple[float, float, float, float]:
-        """Scale pinhole intrinsics to the square network input resolution."""
         sx = float(net_size) / float(self.raw_width)
         sy = float(net_size) / float(self.raw_height)
         return self.fx * sx, self.fy * sy, self.cx * sx, self.cy * sy
@@ -47,6 +51,9 @@ class RobotDetection3D:
     class_name: str
     score: float
     bbox_norm: Tuple[float, float, float, float]  # (cx, cy, w, h) in [0, 1]
+    centroid_norm: Tuple[float, float]            # shape-mask centroid (cx, cy) in [0, 1]
+    grasp_angle_deg: float                        # principal axis angle in [-90, +90] deg
+    grip_width_m: float                           # minor-axis physical grasp width in meters
     depth_m: float
     depth_query_m: float
     depth_map_m: float
@@ -54,10 +61,12 @@ class RobotDetection3D:
     xyz_cam_m: Tuple[float, float, float]
     xyz_base_m: Tuple[float, float, float]
     size_wh_m: Tuple[float, float]
+    mask_area_ratio: float = 0.0
+    mask_64: Optional[np.ndarray] = field(default=None, repr=False)
 
 
 class RobotArmProjector:
-    """Fuses per-query depth + dense depth map and projects detections to 3D robot frame."""
+    """Reconstructs object shape masks, fuses metric depth, and projects 3D grasp poses."""
 
     def __init__(
         self,
@@ -103,10 +112,73 @@ class RobotArmProjector:
             class_names=class_names,
         )
 
-    def sample_box_depth_median(
-        self, depth_map_m: np.ndarray, cx_n: float, cy_n: float, w_n: float, h_n: float
+    @staticmethod
+    def _reconstruct_shape_mask(
+        coeff: np.ndarray,
+        protos: np.ndarray,
+        cx_n: float,
+        cy_n: float,
+        w_n: float,
+        h_n: float,
+        thresh: float = 0.5,
+    ) -> np.ndarray:
+        """Reconstruct binary [Hd, Wd] shape mask cropped to the predicted bounding box."""
+        _, hd, wd = protos.shape
+        logits = np.tensordot(coeff, protos, axes=(0, 0))  # [Hd, Wd]
+        prob = 1.0 / (1.0 + np.exp(-np.clip(logits, -20.0, 20.0)))
+        x1 = int(np.clip((cx_n - 0.5 * w_n) * wd, 0, wd - 1))
+        x2 = int(np.clip(math.ceil((cx_n + 0.5 * w_n) * wd), x1 + 1, wd))
+        y1 = int(np.clip((cy_n - 0.5 * h_n) * hd, 0, hd - 1))
+        y2 = int(np.clip(math.ceil((cy_n + 0.5 * h_n) * hd), y1 + 1, hd))
+        mask = np.zeros((hd, wd), dtype=bool)
+        mask[y1:y2, x1:x2] = prob[y1:y2, x1:x2] >= thresh
+        return mask
+
+    @staticmethod
+    def _shape_pca(mask: np.ndarray, fallback_cx: float, fallback_cy: float, fallback_w: float, fallback_h: float):
+        """Extract exact centroid, principal orientation angle (deg), and minor-axis span (normalized)."""
+        ys, xs = np.nonzero(mask)
+        hd, wd = mask.shape
+        if xs.size < 4:
+            angle = 0.0 if fallback_w >= fallback_h else 90.0
+            return fallback_cx, fallback_cy, angle, min(fallback_w, fallback_h)
+
+        xn = (xs.astype(np.float64) + 0.5) / float(wd)
+        yn = (ys.astype(np.float64) + 0.5) / float(hd)
+        mx, my = float(xn.mean()), float(yn.mean())
+        dx, dy = xn - mx, yn - my
+        mu20 = float(np.mean(dx * dx))
+        mu02 = float(np.mean(dy * dy))
+        mu11 = float(np.mean(dx * dy))
+
+        # Principal axis orientation in [-90, +90] degrees
+        theta_rad = 0.5 * math.atan2(2.0 * mu11, mu20 - mu02)
+        theta_deg = math.degrees(theta_rad)
+
+        # Minor-axis extent (gripper jaw opening axis is perpendicular to principal axis!)
+        nx, ny = -math.sin(theta_rad), math.cos(theta_rad)
+        proj_minor = dx * nx + dy * ny
+        # 5th-to-95th percentile robust grasp span in normalized image coordinates
+        minor_span_n = float(np.percentile(proj_minor, 95) - np.percentile(proj_minor, 5))
+        minor_span_n = max(minor_span_n, 1.0 / float(wd))
+        return mx, my, theta_deg, minor_span_n
+
+    def sample_depth_from_mask_or_box(
+        self,
+        depth_map_m: np.ndarray,
+        cx_n: float,
+        cy_n: float,
+        w_n: float,
+        h_n: float,
+        shape_mask: Optional[np.ndarray] = None,
     ) -> float:
-        """Robust median depth inside the inner 50% core of the bounding box."""
+        """Foreground-only median depth inside shape mask (falls back to inner 50% box core)."""
+        if shape_mask is not None and shape_mask.shape == depth_map_m.shape and shape_mask.sum() >= 4:
+            vals = depth_map_m[shape_mask]
+            valid = vals[(vals >= self.min_depth_m) & (vals <= self.max_depth_m)]
+            if valid.size >= 4:
+                return float(np.median(valid))
+
         hd, wd = depth_map_m.shape[-2], depth_map_m.shape[-1]
         x1 = int(np.clip((cx_n - 0.25 * w_n) * wd, 0, wd - 1))
         x2 = int(np.clip((cx_n + 0.25 * w_n) * wd, x1 + 1, wd))
@@ -115,12 +187,17 @@ class RobotArmProjector:
         patch = depth_map_m[y1:y2, x1:x2]
         valid = patch[(patch >= self.min_depth_m) & (patch <= self.max_depth_m)]
         if valid.size == 0:
-            return float(np.clip(depth_map_m[min(hd - 1, (y1 + y2) // 2), min(wd - 1, (x1 + x2) // 2)],
-                                 self.min_depth_m, self.max_depth_m))
+            return float(
+                np.clip(
+                    depth_map_m[min(hd - 1, (y1 + y2) // 2), min(wd - 1, (x1 + x2) // 2)],
+                    self.min_depth_m,
+                    self.max_depth_m,
+                )
+            )
         return float(np.median(valid))
 
     def backproject(self, cx_n: float, cy_n: float, w_n: float, h_n: float, z_m: float):
-        """Pinhole backprojection from normalized 2D box + metric depth -> 3D cam & robot base."""
+        """Pinhole backprojection from normalized 2D point + metric depth -> 3D cam & robot base."""
         u = cx_n * self.img_size
         v = cy_n * self.img_size
         X_c = (u - self.cx) * z_m / self.fx
@@ -130,10 +207,13 @@ class RobotArmProjector:
         p_cam = np.array([X_c, Y_c, Z_c, 1.0], dtype=np.float64)
         p_base = self.T_base_cam @ p_cam
 
-        # Estimated physical object width/height in meters at depth z_m (for gripper aperture)
         W_m = (w_n * self.img_size) * z_m / self.fx
         H_m = (h_n * self.img_size) * z_m / self.fy
-        return (float(X_c), float(Y_c), float(Z_c)), (float(p_base[0]), float(p_base[1]), float(p_base[2])), (float(W_m), float(H_m))
+        return (
+            (float(X_c), float(Y_c), float(Z_c)),
+            (float(p_base[0]), float(p_base[1]), float(p_base[2])),
+            (float(W_m), float(H_m)),
+        )
 
     def decode(
         self,
@@ -141,24 +221,29 @@ class RobotArmProjector:
         boxes: np.ndarray,
         obj_depth: np.ndarray,
         depth_map: np.ndarray,
+        mask_coeffs: Optional[np.ndarray] = None,
+        mask_protos: Optional[np.ndarray] = None,
         score_thresh: float = 0.35,
         max_dets: int = 16,
+        keep_masks: bool = False,
     ) -> List[RobotDetection3D]:
-        """
-        Decode raw model outputs (either [Q, C] or 4D [C, H5, W5]) into 3D robot targets.
-        No NMS required (end-to-end Hungarian-matched DETR queries).
-        """
+        """Decode raw 4- or 6-tensor model outputs into 3D robot targets (NMS-free)."""
         if cls_logits.ndim == 4:
             cls_logits = cls_logits[0]
             boxes = boxes[0]
             obj_depth = obj_depth[0]
             depth_map = depth_map[0]
+            if mask_coeffs is not None and mask_coeffs.ndim == 4:
+                mask_coeffs = mask_coeffs[0]
+            if mask_protos is not None and mask_protos.ndim == 4:
+                mask_protos = mask_protos[0]
 
         if cls_logits.ndim == 3:
-            # [C, H5, W5] -> [Q, C]
             cls_logits = cls_logits.reshape(cls_logits.shape[0], -1).T
             boxes = boxes.reshape(4, -1).T
             obj_depth = obj_depth.reshape(2, -1).T
+            if mask_coeffs is not None and mask_coeffs.ndim == 3:
+                mask_coeffs = mask_coeffs.reshape(mask_coeffs.shape[0], -1).T
 
         if depth_map.ndim == 3:
             depth_map = depth_map[0]
@@ -176,15 +261,28 @@ class RobotArmProjector:
         dets: List[RobotDetection3D] = []
         for q_idx in order:
             cx_n, cy_n, w_n, h_n = [float(v) for v in boxes[q_idx]]
+            shape_mask = None
+            area_ratio = 0.0
+            if mask_coeffs is not None and mask_protos is not None:
+                shape_mask = self._reconstruct_shape_mask(mask_coeffs[q_idx], mask_protos, cx_n, cy_n, w_n, h_n)
+                area_ratio = float(shape_mask.mean())
+                scx, scy, angle_deg, minor_n = self._shape_pca(shape_mask, cx_n, cy_n, w_n, h_n)
+            else:
+                scx, scy = cx_n, cy_n
+                angle_deg = 0.0 if w_n >= h_n else 90.0
+                minor_n = min(w_n, h_n)
+
             z_q = float(np.clip(obj_depth[q_idx, 0] * self.max_depth_m, self.min_depth_m, self.max_depth_m))
             sigma_m = float(np.exp(np.clip(obj_depth[q_idx, 1], -3.0, 3.0)) * self.max_depth_m * 0.25)
-            z_map = self.sample_box_depth_median(depth_map_m, cx_n, cy_n, w_n, h_n)
+            z_map = self.sample_depth_from_mask_or_box(depth_map_m, cx_n, cy_n, w_n, h_n, shape_mask)
 
-            # Uncertainty-weighted fusion between query depth and dense depth map
             w_q = 1.0 / (1.0 + sigma_m)
             z_fused = float(np.clip(w_q * z_q + (1.0 - w_q) * z_map, self.min_depth_m, self.max_depth_m))
 
-            xyz_cam, xyz_base, size_wh = self.backproject(cx_n, cy_n, w_n, h_n, z_fused)
+            xyz_cam, xyz_base, size_wh = self.backproject(scx, scy, w_n, h_n, z_fused)
+            f_avg = 0.5 * (self.fx + self.fy)
+            grip_w_m = float((minor_n * self.img_size) * z_fused / f_avg)
+
             cid = int(labels[q_idx])
             cname = self.class_names[cid] if cid < len(self.class_names) else f"class_{cid}"
             dets.append(
@@ -193,6 +291,9 @@ class RobotArmProjector:
                     class_name=cname,
                     score=float(scores[q_idx]),
                     bbox_norm=(cx_n, cy_n, w_n, h_n),
+                    centroid_norm=(scx, scy),
+                    grasp_angle_deg=angle_deg,
+                    grip_width_m=grip_w_m,
                     depth_m=z_fused,
                     depth_query_m=z_q,
                     depth_map_m=z_map,
@@ -200,6 +301,8 @@ class RobotArmProjector:
                     xyz_cam_m=xyz_cam,
                     xyz_base_m=xyz_base,
                     size_wh_m=size_wh,
+                    mask_area_ratio=area_ratio,
+                    mask_64=shape_mask if keep_masks else None,
                 )
             )
         return dets

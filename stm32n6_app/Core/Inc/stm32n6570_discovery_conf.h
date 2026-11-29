@@ -65,6 +65,12 @@ extern "C" {
 #define BSP_SD_TX_IT_PRIORITY               15U
 #define BSP_TS_IT_PRIORITY                  15U
 
+#define BSP_CAMERA_ISP_DEFAULT_WHITE_BALANCE    255U
+#define BSP_CAMERA_ISP_DEFAULT_EXPOSURE         128U
+#define BSP_CAMERA_ISP_DEFAULT_CONTRAST         130U
+#define BSP_CAMERA_ISP_STATISTICS_AREA_HEIGHT   1940
+#define BSP_CAMERA_ISP_STATISTICS_AREA_WIDTH    2592
+
 #ifdef __cplusplus
 }
 #endif

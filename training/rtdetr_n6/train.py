@@ -221,12 +221,21 @@ def save_visual_grid(
             out["pred_boxes"][0].cpu().numpy(),
             out["pred_depth"][0].cpu().numpy(),
             out["depth_map"][0].cpu().numpy(),
+            mask_coeffs=out["pred_mask_coeffs"][0].cpu().numpy(),
+            mask_protos=out["mask_protos"][0].cpu().numpy(),
             score_thresh=0.30,
             max_dets=8,
+            keep_masks=True,
         )
 
-        # Panel 0: RGB + predicted boxes + Z depth
+        # Panel 0: RGB + translucent shape masks + predicted boxes + grasp axis + Z depth
         rgb = (img_t.permute(1, 2, 0).numpy() * 255.0).clip(0, 255).astype(np.uint8)
+        for d in dets:
+            if d.mask_64 is not None and d.mask_64.any():
+                m_up = np.array(
+                    Image.fromarray(d.mask_64.astype(np.uint8) * 255).resize((S, S), Image.NEAREST)
+                ) > 127
+                rgb[m_up] = (rgb[m_up].astype(np.float32) * 0.55 + np.array([0, 220, 120]) * 0.45).astype(np.uint8)
         pil_rgb = Image.fromarray(rgb)
         draw = ImageDraw.Draw(pil_rgb)
         for d in dets:
@@ -234,6 +243,11 @@ def save_visual_grid(
             x1, y1 = int((cx - 0.5 * w) * S), int((cy - 0.5 * h) * S)
             x2, y2 = int((cx + 0.5 * w) * S), int((cy + 0.5 * h) * S)
             draw.rectangle([x1, y1, x2, y2], outline=(0, 255, 0), width=2)
+            # Grasp principal axis line through shape centroid
+            scx, scy = d.centroid_norm
+            ang = math.radians(d.grasp_angle_deg)
+            dx, dy = math.cos(ang) * 18.0, math.sin(ang) * 18.0
+            draw.line([scx * S - dx, scy * S - dy, scx * S + dx, scy * S + dy], fill=(255, 60, 60), width=2)
             draw.text((max(2, x1 + 2), max(2, y1 + 2)), f"{d.class_name[:8]} {d.depth_m:.2f}m", fill=(255, 255, 0))
 
         # Panel 1 & 2: Predicted depth & GT depth colorized
@@ -386,6 +400,7 @@ def main() -> None:
         weight_giou=float(lcfg["weight_giou"]),
         weight_obj_depth=float(lcfg["weight_obj_depth"]),
         weight_dense_depth=float(lcfg["weight_dense_depth"]),
+        weight_mask=float(lcfg.get("weight_mask", 2.0)),
         aux_weight=float(lcfg["aux_weight"]),
     )
 
@@ -522,7 +537,7 @@ def main() -> None:
         print(
             f"[EP {epoch:03d}/{epochs:03d}] {dt:5.1f}s | lr={row['lr']:.2e} | "
             f"tot={row['loss_total']:.3f} (vfl={row['loss_vfl']:.3f} box={row['loss_bbox']:.3f} "
-            f"giou={row['loss_giou']:.3f} zd={row['loss_obj_depth']:.3f} dd={row['loss_dense_depth']:.3f})"
+            f"giou={row['loss_giou']:.3f} msk={row['loss_mask']:.3f} zd={row['loss_obj_depth']:.3f} dd={row['loss_dense_depth']:.3f})"
             + (
                 f" || F1@50={row['val_f1_50']:.3f} RMSE={row['val_depth_rmse_m']:.3f}m "
                 f"d1={row['val_depth_delta1']:.3f} 3D={row['val_pos3d_err_cm']:.1f}cm"

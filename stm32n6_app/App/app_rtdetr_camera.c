@@ -1,0 +1,545 @@
+/**
+ * app_rtdetr_camera.c — STM32N6570-DK Live Camera (IMX335 + DCMIPP + ISP)
+ *                       + Neural-ART NPU RT-DETR-N6-Depth (Box + Shape Mask + Depth)
+ *                       + 3D Robot Arm Grasp Pose Telemetry (UART1 + 800x480 LCD).
+ *
+ * Uses the EXACT SAME Static INT8 QDQ ONNX model tested on PC (`test_camera_pc.py`)
+ * compiled by ST Edge AI 4.0 into `st_ai_output_rtdetr_n6/`.
+ *
+ * Pipeline per frame:
+ *   1. DCMIPP Pipe1 + IMX335 + ST ISP captures 800x480 RGB565 frame into PSRAM `s_cam_fb`
+ *   2. Copy camera frame to LCD framebuffer `s_lcd_fb` & downsample to NPU input [1,3,256,256] INT8
+ *   3. Clean D-cache -> run `stai_rtdetr_n6_run()` on Neural-ART NPU -> invalidate D-cache
+ *   4. Decode all 6 NPU outputs (NMS-free):
+ *        - OUT_1: cls_logits  [1, C, 8, 8]
+ *        - OUT_2: boxes       [1, 4, 8, 8]
+ *        - OUT_3: obj_depth   [1, 2, 8, 8]
+ *        - OUT_4: depth_map   [1, 1, 64, 64]
+ *        - OUT_5: mask_coeffs [1, P, 8, 8]
+ *        - OUT_6: mask_protos [1, P, 64, 64]
+ *   5. For each detection:
+ *        - Reconstruct 64x64 shape mask inside bounding box (`sigmoid(coeffs . protos)`)
+ *        - Compute exact shape centroid, PCA grasp angle (deg), minor-axis grip width (m)
+ *        - Compute foreground-only mask median depth fused with query depth (weighted by sigma)
+ *        - Backproject via `rtdetr_project_3d()` (from `robot_calib.h`) -> Robot Base (X, Y, Z)
+ *   6. Overlay bounding boxes, shape contour, grasp axis, and depth inset on 800x480 LCD
+ *      and transmit compact JSON pose packets over UART1 (115200 baud) to robot controller.
+ */
+
+#include "app_rtdetr_camera.h"
+#include "main.h"
+#include "robot_calib.h"
+#include "fonts.h"
+#include "stai_rtdetr_n6.h"
+#include "stm32n6570_discovery.h"
+#include "stm32n6570_discovery_camera.h"
+#include "stm32n6570_discovery_lcd.h"
+#include "stm32n6570_discovery_xspi.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+extern void uart_log(const char *s);
+
+/* Keep STM32N6570_APP.ld NOR dead-page skip section active on this board */
+__attribute__((section(".dead_page_skip_data"), used))
+const uint8_t sb_dead_page_skip[512] = {0};
+
+/* ── PSRAM Framebuffers (low 16 MB, 0x90000000..0x91000000) ──────────────── */
+__attribute__((section(".psram_bss"), aligned(32)))
+static uint16_t s_cam_fb[RTDETR_CAM_H * RTDETR_CAM_W];
+
+__attribute__((section(".psram_bss"), aligned(32)))
+static uint16_t s_lcd_fb[RTDETR_DISP_H * RTDETR_DISP_W];
+
+/* ── ST.AI Network Context & Baked NPU I/O Buffer Pointers ───────────────── */
+static uint8_t s_net_ctx[STAI_RTDETR_N6_CONTEXT_SIZE] __attribute__((aligned(32)));
+static stai_network *s_net = (stai_network *)s_net_ctx;
+static stai_ptr s_in_ptrs[STAI_RTDETR_N6_IN_NUM];
+static stai_ptr s_out_ptrs[STAI_RTDETR_N6_OUT_NUM];
+
+static volatile uint32_t s_cam_frame_ready = 0;
+static uint32_t s_cam_ok = 0;
+static uint32_t s_npu_ok = 0;
+static uint32_t s_frame_counter = 0;
+
+/* Quantization scales & offsets auto-synced from ST Edge AI generated header */
+static const float   k_in_scale[]  = STAI_RTDETR_N6_IN_1_SCALES;
+static const int32_t k_in_zp[]     = STAI_RTDETR_N6_IN_1_OFFSETS;
+static const float   k_o1_scale[]  = STAI_RTDETR_N6_OUT_1_SCALES;
+static const int32_t k_o1_zp[]     = STAI_RTDETR_N6_OUT_1_OFFSETS;
+static const float   k_o2_scale[]  = STAI_RTDETR_N6_OUT_2_SCALES;
+static const int32_t k_o2_zp[]     = STAI_RTDETR_N6_OUT_2_OFFSETS;
+static const float   k_o3_scale[]  = STAI_RTDETR_N6_OUT_3_SCALES;
+static const int32_t k_o3_zp[]     = STAI_RTDETR_N6_OUT_3_OFFSETS;
+static const float   k_o4_scale[]  = STAI_RTDETR_N6_OUT_4_SCALES;
+static const int32_t k_o4_zp[]     = STAI_RTDETR_N6_OUT_4_OFFSETS;
+static const float   k_o5_scale[]  = STAI_RTDETR_N6_OUT_5_SCALES;
+static const int32_t k_o5_zp[]     = STAI_RTDETR_N6_OUT_5_OFFSETS;
+static const float   k_o6_scale[]  = STAI_RTDETR_N6_OUT_6_SCALES;
+static const int32_t k_o6_zp[]     = STAI_RTDETR_N6_OUT_6_OFFSETS;
+
+/* Scratch buffers in internal RAM for shape mask & depth median */
+static uint8_t s_obj_mask[64 * 64];
+static float   s_depth_samples[256];
+
+/* ── Camera Interrupt Handlers ───────────────────────────────────────────── */
+void DCMIPP_IRQHandler(void)
+{
+    BSP_CAMERA_IRQHandler(0);
+}
+
+void BSP_CAMERA_FrameEventCallback(uint32_t Instance)
+{
+    (void)Instance;
+    s_cam_frame_ready = 1U;
+}
+
+/* ── Small helpers ───────────────────────────────────────────────────────── */
+static inline float dequant_s8(int8_t v, float scale, int32_t zp)
+{
+    return ((float)((int32_t)v - zp)) * scale;
+}
+
+static inline float fast_sigmoid(float x)
+{
+    if (x < -15.0f) return 0.0f;
+    if (x >  15.0f) return 1.0f;
+    return 1.0f / (1.0f + expf(-x));
+}
+
+static inline int clamp_i(int v, int lo, int hi)
+{
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+static inline float clamp_f(float v, float lo, float hi)
+{
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+static uint16_t depth_to_rgb565(float d_norm)
+{
+    int u = clamp_i((int)(d_norm * 255.0f), 0, 255);
+    int r = clamp_i((int)(255.0f - u * 1.4f), 0, 255);
+    int g = clamp_i(255 - (u > 128 ? (u - 128) * 2 : (128 - u) * 2), 0, 255);
+    int b = u;
+    return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+}
+
+static void lcd_put_pixel(int x, int y, uint16_t col)
+{
+    if ((unsigned)x < RTDETR_DISP_W && (unsigned)y < RTDETR_DISP_H) {
+        s_lcd_fb[y * RTDETR_DISP_W + x] = col;
+    }
+}
+
+static void lcd_draw_rect(int x1, int y1, int x2, int y2, uint16_t col)
+{
+    x1 = clamp_i(x1, 0, RTDETR_DISP_W - 1);
+    x2 = clamp_i(x2, 0, RTDETR_DISP_W - 1);
+    y1 = clamp_i(y1, 0, RTDETR_DISP_H - 1);
+    y2 = clamp_i(y2, 0, RTDETR_DISP_H - 1);
+    for (int x = x1; x <= x2; x++) {
+        lcd_put_pixel(x, y1, col);
+        lcd_put_pixel(x, y1 + 1, col);
+        lcd_put_pixel(x, y2, col);
+        lcd_put_pixel(x, y2 - 1, col);
+    }
+    for (int y = y1; y <= y2; y++) {
+        lcd_put_pixel(x1, y, col);
+        lcd_put_pixel(x1 + 1, y, col);
+        lcd_put_pixel(x2, y, col);
+        lcd_put_pixel(x2 - 1, y, col);
+    }
+}
+
+static void lcd_draw_line(int x0, int y0, int x1, int y1, uint16_t col)
+{
+    int dx = (x1 > x0) ? (x1 - x0) : (x0 - x1);
+    int dy = (y1 > y0) ? (y1 - y0) : (y0 - y1);
+    int sx = (x0 < x1) ? 1 : -1;
+    int sy = (y0 < y1) ? 1 : -1;
+    int err = dx - dy;
+    for (int step = 0; step < 256; step++) {
+        lcd_put_pixel(x0, y0, col);
+        lcd_put_pixel(x0 + 1, y0, col);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 <  dx) { err += dx; y0 += sy; }
+    }
+}
+
+/* Downsample 800x480 RGB565 camera frame -> NCHW INT8 [1, 3, 256, 256] NPU input */
+static void preprocess_cam_to_npu_s8(const uint16_t *rgb565, int8_t *dst_nchw)
+{
+    const float inv_scale = 1.0f / k_in_scale[0];
+    const int32_t zp = k_in_zp[0];
+    const int plane = RTDETR_NET_SIZE * RTDETR_NET_SIZE;
+
+    int8_t *dst_r = dst_nchw;
+    int8_t *dst_g = dst_nchw + plane;
+    int8_t *dst_b = dst_nchw + 2 * plane;
+
+    for (int y = 0; y < RTDETR_NET_SIZE; y++) {
+        int sy = (y * RTDETR_CAM_H) / RTDETR_NET_SIZE;
+        const uint16_t *src_row = rgb565 + sy * RTDETR_CAM_W;
+        int row_off = y * RTDETR_NET_SIZE;
+        for (int x = 0; x < RTDETR_NET_SIZE; x++) {
+            int sx = (x * RTDETR_CAM_W) / RTDETR_NET_SIZE;
+            uint16_t p = src_row[sx];
+            float r = (float)((p >> 11) & 0x1F) * (1.0f / 31.0f);
+            float g = (float)((p >> 5)  & 0x3F) * (1.0f / 63.0f);
+            float b = (float)(p & 0x1F)         * (1.0f / 31.0f);
+
+            int qr = clamp_i((int)lrintf(r * inv_scale) + zp, -128, 127);
+            int qg = clamp_i((int)lrintf(g * inv_scale) + zp, -128, 127);
+            int qb = clamp_i((int)lrintf(b * inv_scale) + zp, -128, 127);
+
+            dst_r[row_off + x] = (int8_t)qr;
+            dst_g[row_off + x] = (int8_t)qg;
+            dst_b[row_off + x] = (int8_t)qb;
+        }
+    }
+}
+
+/* Simple insertion sort for robust median depth */
+static float compute_median(float *arr, int n)
+{
+    for (int i = 1; i < n; i++) {
+        float key = arr[i];
+        int j = i - 1;
+        while (j >= 0 && arr[j] > key) {
+            arr[j + 1] = arr[j];
+            j--;
+        }
+        arr[j + 1] = key;
+    }
+    return arr[n / 2];
+}
+
+/* Decode all 6 NPU INT8 tensors into 3D robot targets (Box + Shape Mask + Depth) */
+static int decode_rtdetr_outputs(rtdetr_det3d_t *dets, int max_dets, float score_thresh)
+{
+    const int8_t *cls_s8   = (const int8_t *)s_out_ptrs[0]; /* [C, 8, 8] */
+    const int8_t *box_s8   = (const int8_t *)s_out_ptrs[1]; /* [4, 8, 8] */
+    const int8_t *odep_s8  = (const int8_t *)s_out_ptrs[2]; /* [2, 8, 8] */
+    const int8_t *dmap_s8  = (const int8_t *)s_out_ptrs[3]; /* [1, 64, 64] */
+    const int8_t *mcoef_s8 = (const int8_t *)s_out_ptrs[4]; /* [P, 8, 8] */
+    const int8_t *mprot_s8 = (const int8_t *)s_out_ptrs[5]; /* [P, 64, 64] */
+
+    const int n_cls = STAI_RTDETR_N6_OUT_1_CHANNEL;
+    const int n_q   = STAI_RTDETR_N6_OUT_1_HEIGHT * STAI_RTDETR_N6_OUT_1_WIDTH; /* 64 */
+    const int n_p   = STAI_RTDETR_N6_OUT_5_CHANNEL;                             /* 16 */
+    const int dh    = STAI_RTDETR_N6_OUT_4_HEIGHT;                              /* 64 */
+    const int dw    = STAI_RTDETR_N6_OUT_4_WIDTH;                               /* 64 */
+
+    int count = 0;
+
+    for (int q = 0; q < n_q; q++) {
+        /* 1. Find best class score for query q */
+        int best_c = 0;
+        int8_t best_raw = cls_s8[q];
+        for (int c = 1; c < n_cls; c++) {
+            int8_t v = cls_s8[c * n_q + q];
+            if (v > best_raw) {
+                best_raw = v;
+                best_c = c;
+            }
+        }
+        float score = fast_sigmoid(dequant_s8(best_raw, k_o1_scale[0], k_o1_zp[0]));
+        if (score < score_thresh) continue;
+
+        /* 2. Box (cx, cy, w, h) in [0, 1] */
+        float cx = clamp_f(dequant_s8(box_s8[0 * n_q + q], k_o2_scale[0], k_o2_zp[0]), 0.0f, 1.0f);
+        float cy = clamp_f(dequant_s8(box_s8[1 * n_q + q], k_o2_scale[0], k_o2_zp[0]), 0.0f, 1.0f);
+        float bw = clamp_f(dequant_s8(box_s8[2 * n_q + q], k_o2_scale[0], k_o2_zp[0]), 0.01f, 1.0f);
+        float bh = clamp_f(dequant_s8(box_s8[3 * n_q + q], k_o2_scale[0], k_o2_zp[0]), 0.01f, 1.0f);
+
+        /* 3. Reconstruct 64x64 shape mask inside bounding box + compute PCA & masked depth */
+        int x1 = clamp_i((int)((cx - 0.5f * bw) * dw), 0, dw - 1);
+        int x2 = clamp_i((int)ceilf((cx + 0.5f * bw) * dw), x1 + 1, dw);
+        int y1 = clamp_i((int)((cy - 0.5f * bh) * dh), 0, dh - 1);
+        int y2 = clamp_i((int)ceilf((cy + 0.5f * bh) * dh), y1 + 1, dh);
+
+        float coeffs[32];
+        int np_clamped = (n_p < 32) ? n_p : 32;
+        for (int p = 0; p < np_clamped; p++) {
+            coeffs[p] = dequant_s8(mcoef_s8[p * n_q + q], k_o5_scale[0], k_o5_zp[0]);
+        }
+
+        memset(s_obj_mask, 0, sizeof(s_obj_mask));
+        float sum_x = 0.0f, sum_y = 0.0f;
+        int m_cnt = 0;
+        int d_cnt = 0;
+
+        for (int y = y1; y < y2; y++) {
+            for (int x = x1; x < x2; x++) {
+                int idx = y * dw + x;
+                float logit = 0.0f;
+                for (int p = 0; p < np_clamped; p++) {
+                    float pv = dequant_s8(mprot_s8[p * dh * dw + idx], k_o6_scale[0], k_o6_zp[0]);
+                    logit += coeffs[p] * pv;
+                }
+                if (logit >= 0.0f) { /* sigmoid(logit) >= 0.5 */
+                    s_obj_mask[idx] = 1U;
+                    sum_x += ((float)x + 0.5f) / (float)dw;
+                    sum_y += ((float)y + 0.5f) / (float)dh;
+                    m_cnt++;
+                    if (d_cnt < 256) {
+                        float zm = dequant_s8(dmap_s8[idx], k_o4_scale[0], k_o4_zp[0]) * RTDETR_MAX_DEPTH;
+                        if (zm >= RTDETR_MIN_DEPTH && zm <= RTDETR_MAX_DEPTH) {
+                            s_depth_samples[d_cnt++] = zm;
+                        }
+                    }
+                }
+            }
+        }
+
+        /* 4. Exact shape centroid, PCA grasp angle (deg), minor-axis grasp width */
+        float scx = cx, scy = cy, angle_deg = (bw >= bh) ? 0.0f : 90.0f;
+        float minor_n = (bw < bh) ? bw : bh;
+        if (m_cnt >= 4) {
+            scx = sum_x / (float)m_cnt;
+            scy = sum_y / (float)m_cnt;
+            float mu20 = 0.0f, mu02 = 0.0f, mu11 = 0.0f;
+            for (int y = y1; y < y2; y++) {
+                float yn = ((float)y + 0.5f) / (float)dh - scy;
+                for (int x = x1; x < x2; x++) {
+                    if (!s_obj_mask[y * dw + x]) continue;
+                    float xn = ((float)x + 0.5f) / (float)dw - scx;
+                    mu20 += xn * xn;
+                    mu02 += yn * yn;
+                    mu11 += xn * yn;
+                }
+            }
+            float theta = 0.5f * atan2f(2.0f * mu11, mu20 - mu02);
+            angle_deg = theta * (180.0f / 3.14159265f);
+            float nx = -sinf(theta), ny = cosf(theta);
+            float pmin = 1e6f, pmax = -1e6f;
+            for (int y = y1; y < y2; y++) {
+                float yn = ((float)y + 0.5f) / (float)dh - scy;
+                for (int x = x1; x < x2; x++) {
+                    if (!s_obj_mask[y * dw + x]) continue;
+                    float xn = ((float)x + 0.5f) / (float)dw - scx;
+                    float pr = xn * nx + yn * ny;
+                    if (pr < pmin) pmin = pr;
+                    if (pr > pmax) pmax = pr;
+                }
+            }
+            if (pmax > pmin) minor_n = pmax - pmin;
+        }
+
+        /* 5. Uncertainty-weighted fusion of per-query depth and foreground shape-mask median depth */
+        float z_q = clamp_f(dequant_s8(odep_s8[0 * n_q + q], k_o3_scale[0], k_o3_zp[0]) * RTDETR_MAX_DEPTH,
+                            RTDETR_MIN_DEPTH, RTDETR_MAX_DEPTH);
+        float log_sig = clamp_f(dequant_s8(odep_s8[1 * n_q + q], k_o3_scale[0], k_o3_zp[0]), -3.0f, 3.0f);
+        float sigma_m = expf(log_sig) * RTDETR_MAX_DEPTH * 0.25f;
+
+        float z_map = z_q;
+        if (d_cnt >= 4) {
+            z_map = compute_median(s_depth_samples, d_cnt);
+        } else {
+            int cy_d = clamp_i((int)(cy * dh), 0, dh - 1);
+            int cx_d = clamp_i((int)(cx * dw), 0, dw - 1);
+            z_map = clamp_f(dequant_s8(dmap_s8[cy_d * dw + cx_d], k_o4_scale[0], k_o4_zp[0]) * RTDETR_MAX_DEPTH,
+                            RTDETR_MIN_DEPTH, RTDETR_MAX_DEPTH);
+        }
+        float w_q = 1.0f / (1.0f + sigma_m);
+        float z_fused = clamp_f(w_q * z_q + (1.0f - w_q) * z_map, RTDETR_MIN_DEPTH, RTDETR_MAX_DEPTH);
+
+        /* 6. Project to 3D robot arm base frame via robot_calib.h */
+        float xb, yb, zb;
+        rtdetr_project_3d(scx, scy, z_fused, &xb, &yb, &zb);
+        float f_avg = 0.5f * (CAM_FX_NET + CAM_FY_NET);
+        float grip_m = (minor_n * (float)RTDETR_IMG_SIZE) * z_fused / f_avg;
+
+        /* Insert sorted by score (keep top max_dets) */
+        int slot = count;
+        if (count >= max_dets) {
+            int min_i = 0;
+            for (int k = 1; k < max_dets; k++) {
+                if (dets[k].score < dets[min_i].score) min_i = k;
+            }
+            if (score <= dets[min_i].score) continue;
+            slot = min_i;
+        } else {
+            count++;
+        }
+
+        dets[slot].class_id        = best_c;
+        dets[slot].score           = score;
+        dets[slot].cx_n            = cx;
+        dets[slot].cy_n            = cy;
+        dets[slot].w_n             = bw;
+        dets[slot].h_n             = bh;
+        dets[slot].centroid_x      = scx;
+        dets[slot].centroid_y      = scy;
+        dets[slot].grasp_angle_deg = angle_deg;
+        dets[slot].grip_width_m    = grip_m;
+        dets[slot].depth_m         = z_fused;
+        dets[slot].depth_sigma_m   = sigma_m;
+        dets[slot].x_base_m        = xb;
+        dets[slot].y_base_m        = yb;
+        dets[slot].z_base_m        = zb;
+    }
+
+    return count;
+}
+
+/* Paint a 128x128 colorized depth map inset in the top-right corner of the LCD */
+static void draw_depth_inset_on_lcd(void)
+{
+    const int8_t *dmap_s8 = (const int8_t *)s_out_ptrs[3];
+    const int dh = STAI_RTDETR_N6_OUT_4_HEIGHT;
+    const int dw = STAI_RTDETR_N6_OUT_4_WIDTH;
+    const int x0 = RTDETR_DISP_W - (dw * 2) - 8;
+    const int y0 = 8;
+
+    for (int y = 0; y < dh; y++) {
+        for (int x = 0; x < dw; x++) {
+            float dn = dequant_s8(dmap_s8[y * dw + x], k_o4_scale[0], k_o4_zp[0]);
+            uint16_t c = depth_to_rgb565(dn);
+            int px = x0 + x * 2;
+            int py = y0 + y * 2;
+            s_lcd_fb[(py)     * RTDETR_DISP_W + px]     = c;
+            s_lcd_fb[(py)     * RTDETR_DISP_W + px + 1] = c;
+            s_lcd_fb[(py + 1) * RTDETR_DISP_W + px]     = c;
+            s_lcd_fb[(py + 1) * RTDETR_DISP_W + px + 1] = c;
+        }
+    }
+    lcd_draw_rect(x0 - 1, y0 - 1, x0 + dw * 2, y0 + dh * 2, 0xFFFF);
+}
+
+void App_RTDETR_Camera_Init(void)
+{
+    uart_log("[RTDETR] Initializing PSRAM (XSPI1)...\r\n");
+    if (BSP_XSPI_RAM_Init(0) == BSP_ERROR_NONE) {
+        BSP_XSPI_RAM_EnableMemoryMappedMode(0);
+        MODIFY_REG(XSPI1->CR, XSPI_CR_NOPREF, XSPI_CR_NOPREF);
+    } else {
+        uart_log("[RTDETR][ERR] PSRAM init failed!\r\n");
+    }
+
+    memset(s_cam_fb, 0, sizeof(s_cam_fb));
+    memset(s_lcd_fb, 0, sizeof(s_lcd_fb));
+    SCB_CleanDCache_by_Addr((uint32_t *)s_lcd_fb, sizeof(s_lcd_fb));
+
+    uart_log("[RTDETR] Initializing 800x480 LCD...\r\n");
+    BSP_LCD_Init(0, LCD_ORIENTATION_LANDSCAPE);
+    BSP_LCD_SetActiveLayer(0, 0);
+    BSP_LCD_SetLayerAddress(0, 0, (uint32_t)s_lcd_fb);
+    BSP_LCD_Reload(0, BSP_LCD_RELOAD_IMMEDIATE);
+    BSP_LCD_DisplayOn(0);
+
+    uart_log("[RTDETR] Initializing IMX335 + DCMIPP + ISP Camera...\r\n");
+    if (BSP_CAMERA_Init(0, CAMERA_R2592x1944, CAMERA_PF_RAW_RGGB10) == BSP_ERROR_NONE) {
+        if (BSP_CAMERA_Start(0, (uint8_t *)s_cam_fb, CAMERA_MODE_CONTINUOUS) == BSP_ERROR_NONE) {
+            s_cam_ok = 1U;
+            uart_log("[RTDETR] Camera streaming 800x480 RGB565 -> PSRAM OK.\r\n");
+        } else {
+            uart_log("[RTDETR][WARN] BSP_CAMERA_Start failed.\r\n");
+        }
+    } else {
+        uart_log("[RTDETR][WARN] BSP_CAMERA_Init failed (is MB1854 IMX335 module connected?).\r\n");
+    }
+
+    uart_log("[RTDETR] Initializing Neural-ART NPU model (rtdetr_n6)...\r\n");
+    if (stai_rtdetr_n6_init(s_net) == STAI_SUCCESS) {
+        stai_size n_in = STAI_RTDETR_N6_IN_NUM;
+        stai_size n_out = STAI_RTDETR_N6_OUT_NUM;
+        stai_rtdetr_n6_get_inputs(s_net, s_in_ptrs, &n_in);
+        stai_rtdetr_n6_get_outputs(s_net, s_out_ptrs, &n_out);
+        s_npu_ok = 1U;
+        uart_log("[RTDETR] Neural-ART NPU model ready (1 in, 6 outs: box+shape+depth).\r\n");
+    } else {
+        uart_log("[RTDETR][ERR] stai_rtdetr_n6_init failed!\r\n");
+    }
+}
+
+void App_RTDETR_Camera_Run(void)
+{
+    if (s_cam_ok) {
+        /* Run ST ISP auto-exposure / auto-white-balance background processing */
+        BSP_CAMERA_BackgroundProcess();
+        if (s_cam_frame_ready) {
+            s_cam_frame_ready = 0U;
+            SCB_InvalidateDCache_by_Addr((uint32_t *)s_cam_fb, sizeof(s_cam_fb));
+        }
+    }
+
+    /* Copy camera frame to LCD staging framebuffer */
+    memcpy(s_lcd_fb, s_cam_fb, sizeof(s_lcd_fb));
+
+    if (!s_npu_ok) {
+        SCB_CleanDCache_by_Addr((uint32_t *)s_lcd_fb, sizeof(s_lcd_fb));
+        BSP_LCD_Reload(0, BSP_LCD_RELOAD_VERTICAL_BLANKING);
+        HAL_Delay(50);
+        return;
+    }
+
+    uint32_t t0 = HAL_GetTick();
+
+    /* 1. Preprocess 800x480 RGB565 -> 256x256 INT8 NCHW NPU input */
+    preprocess_cam_to_npu_s8(s_cam_fb, (int8_t *)s_in_ptrs[0]);
+    SCB_CleanDCache_by_Addr((uint32_t *)s_in_ptrs[0], STAI_RTDETR_N6_IN_1_SIZE_BYTES);
+
+    /* 2. Execute Neural-ART NPU inference */
+    stai_return_code rc = stai_rtdetr_n6_run(s_net, STAI_MODE_SYNC);
+    uint32_t dt_ms = HAL_GetTick() - t0;
+
+    if (rc != STAI_SUCCESS) {
+        uart_log("[RTDETR][ERR] stai_rtdetr_n6_run failed!\r\n");
+        HAL_Delay(100);
+        return;
+    }
+
+    /* 3. Invalidate D-cache on all 6 NPU output buffers before CPU decode */
+    static const uint32_t k_out_bytes[STAI_RTDETR_N6_OUT_NUM] = STAI_RTDETR_N6_OUT_SIZES_BYTES;
+    for (int i = 0; i < STAI_RTDETR_N6_OUT_NUM; i++) {
+        SCB_InvalidateDCache_by_Addr((uint32_t *)s_out_ptrs[i], (int32_t)k_out_bytes[i]);
+    }
+
+    /* 4. Decode boxes + shape masks + PCA grasp angle + metric depth -> 3D Robot Base XYZ */
+    rtdetr_det3d_t dets[RTDETR_MAX_DETS];
+    int n_dets = decode_rtdetr_outputs(dets, RTDETR_MAX_DETS, 0.35f);
+
+    /* 5. Overlay detections + grasp axis + depth map inset onto 800x480 LCD */
+    for (int i = 0; i < n_dets; i++) {
+        const rtdetr_det3d_t *d = &dets[i];
+        int x1 = (int)((d->cx_n - 0.5f * d->w_n) * RTDETR_DISP_W);
+        int y1 = (int)((d->cy_n - 0.5f * d->h_n) * RTDETR_DISP_H);
+        int x2 = (int)((d->cx_n + 0.5f * d->w_n) * RTDETR_DISP_W);
+        int y2 = (int)((d->cy_n + 0.5f * d->h_n) * RTDETR_DISP_H);
+        lcd_draw_rect(x1, y1, x2, y2, 0x07E0); /* Green box */
+
+        /* Draw red principal grasp axis through exact shape centroid */
+        int sx = (int)(d->centroid_x * RTDETR_DISP_W);
+        int sy = (int)(d->centroid_y * RTDETR_DISP_H);
+        float ang = d->grasp_angle_deg * (3.14159265f / 180.0f);
+        int dx = (int)(cosf(ang) * 28.0f);
+        int dy = (int)(sinf(ang) * 28.0f);
+        lcd_draw_line(sx - dx, sy - dy, sx + dx, sy + dy, 0xF800); /* Red grasp axis */
+    }
+    draw_depth_inset_on_lcd();
+
+    SCB_CleanDCache_by_Addr((uint32_t *)s_lcd_fb, sizeof(s_lcd_fb));
+    BSP_LCD_Reload(0, BSP_LCD_RELOAD_VERTICAL_BLANKING);
+
+    /* 6. Stream compact 3D robot arm JSON packet over UART1 (115200 baud) */
+    char buf[256];
+    snprintf(buf, sizeof(buf), "{\"frame\":%lu,\"ms\":%lu,\"n\":%d,\"dets\":[",
+             (unsigned long)s_frame_counter++, (unsigned long)dt_ms, n_dets);
+    uart_log(buf);
+    for (int i = 0; i < n_dets; i++) {
+        const rtdetr_det3d_t *d = &dets[i];
+        snprintf(buf, sizeof(buf),
+                 "%s{\"c\":%d,\"s\":%.2f,\"z\":%.3f,\"sig\":%.3f,\"x\":%.3f,\"y\":%.3f,\"zb\":%.3f,\"ang\":%.1f,\"gw\":%.3f}",
+                 (i > 0 ? "," : ""), d->class_id, d->score, d->depth_m, d->depth_sigma_m,
+                 d->x_base_m, d->y_base_m, d->z_base_m, d->grasp_angle_deg, d->grip_width_m);
+        uart_log(buf);
+    }
+    uart_log("]}\r\n");
+}

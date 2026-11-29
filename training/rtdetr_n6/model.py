@@ -303,6 +303,30 @@ class DepthGuidedHead(nn.Module):
         return depth_norm, depth_feat_s5
 
 
+class MaskProtoHead(nn.Module):
+    """
+    Mask-RT-DETR / RF-DETR-Seg inspired Prototype Shape Mask Head (100% NPU HW).
+
+    Generates `num_protos` shared spatial basis masks [B, P, H/4, W/4] from high-res
+    encoder feature F3 (32x32 -> 64x64). Combined with each query's mask coefficients
+    [B, P, 8, 8], yields pixel-accurate object silhouettes for grasp angle (PCA) and
+    background-free foreground depth sampling.
+    """
+
+    def __init__(self, d_model: int, num_protos: int = 16):
+        super().__init__()
+        mid = max(32, d_model // 2)
+        self.net = nn.Sequential(
+            conv_bn_act(d_model, mid, k=3, s=1, act=True),
+            nn.Upsample(scale_factor=2, mode="nearest"),
+            conv_bn_act(mid, mid, k=3, s=1, act=True),
+            nn.Conv2d(mid, num_protos, kernel_size=1),
+        )
+
+    def forward(self, f3: torch.Tensor) -> torch.Tensor:
+        return self.net(f3)  # [B, num_protos, H/4, W/4]
+
+
 class N6DecoderLayer(nn.Module):
     """
     One iterative refinement layer of the N6 DETR Query Decoder.
@@ -391,6 +415,7 @@ class RTDETRN6Depth(nn.Module):
         num_classes: int = 80,
         img_size: int = 256,
         decoder_layers: int = 3,
+        num_protos: int = 16,
         max_depth_m: float = 10.0,
         export_mode: bool = False,
     ):
@@ -407,12 +432,14 @@ class RTDETRN6Depth(nn.Module):
         self.num_queries = self.s5_hw * self.s5_hw  # 64 for 256x256, 100 for 320x320
         self.d_model = cfg["d_model"]
         self.decoder_layers = decoder_layers
+        self.num_protos = num_protos
         self.max_depth_m = max_depth_m
         self.export_mode = export_mode
 
         self.backbone = N6Backbone(cfg["channels"], cfg["depths"])
         self.encoder = N6HybridEncoder(self.backbone.out_channels, self.d_model, s5_hw=self.s5_hw)
         self.depth_head = DepthGuidedHead(self.d_model)
+        self.mask_proto_head = MaskProtoHead(self.d_model, num_protos=num_protos)
 
         # Multi-scale visual memory aggregation at S5 resolution (combines F3, F4, F5!)
         self.mem_f3_down = nn.Sequential(
@@ -441,6 +468,7 @@ class RTDETRN6Depth(nn.Module):
         self.cls_heads = nn.ModuleList([nn.Conv2d(self.d_model, num_classes, 1) for _ in range(decoder_layers)])
         self.box_heads = nn.ModuleList([nn.Conv2d(self.d_model, 4, 1) for _ in range(decoder_layers)])
         self.depth_heads = nn.ModuleList([nn.Conv2d(self.d_model, 2, 1) for _ in range(decoder_layers)])
+        self.mask_coeff_heads = nn.ModuleList([nn.Conv2d(self.d_model, num_protos, 1) for _ in range(decoder_layers)])
 
         self._init_weights()
 
@@ -457,6 +485,9 @@ class RTDETRN6Depth(nn.Module):
         for head in self.depth_heads:
             nn.init.normal_(head.weight, std=0.01)
             nn.init.zeros_(head.bias)
+        for head in self.mask_coeff_heads:
+            nn.init.normal_(head.weight, std=0.01)
+            nn.init.zeros_(head.bias)
 
     @staticmethod
     def _flatten_queries(t: torch.Tensor) -> torch.Tensor:
@@ -469,6 +500,8 @@ class RTDETRN6Depth(nn.Module):
 
         # Dense metric depth map + depth-guided feature representation
         depth_map, depth_mem = self.depth_head(f3, f4, f5)
+        # Prototype basis masks for pixel-accurate object shape extraction [B, P, H/4, W/4]
+        mask_protos = self.mask_proto_head(f3)
 
         # Multi-scale visual memory at S5 resolution
         vis_mem = self.mem_fuse(
@@ -486,6 +519,7 @@ class RTDETRN6Depth(nn.Module):
         cls_out = None
         box_out = None
         depth_out = None
+        mask_coeff_out = None
 
         for i, dec in enumerate(self.dec_layers):
             q = dec(q, vis_mem, depth_mem, q_pos)
@@ -499,6 +533,7 @@ class RTDETRN6Depth(nn.Module):
                 d_z = torch.sigmoid(raw_d[:, 0:1, :, :])
                 d_s = torch.clamp(raw_d[:, 1:2, :, :], -3.0, 3.0)
                 depth_out = torch.cat([d_z, d_s], dim=1)
+                mask_coeff_out = self.mask_coeff_heads[i](q)
 
                 if not self.export_mode and not is_last:
                     aux_outputs.append(
@@ -506,17 +541,20 @@ class RTDETRN6Depth(nn.Module):
                             "pred_logits": self._flatten_queries(cls_out),
                             "pred_boxes": self._flatten_queries(box_out),
                             "pred_depth": self._flatten_queries(depth_out),
+                            "pred_mask_coeffs": self._flatten_queries(mask_coeff_out),
                         }
                     )
 
         if self.export_mode:
-            # 4 static 4D tensors for STM32N6 Neural-ART NPU
-            return cls_out, box_out, depth_out, depth_map
+            # 6 static 4D tensors for STM32N6 Neural-ART NPU (boxes + shape + depth)
+            return cls_out, box_out, depth_out, depth_map, mask_coeff_out, mask_protos
 
         return {
             "pred_logits": self._flatten_queries(cls_out),
             "pred_boxes": self._flatten_queries(box_out),
             "pred_depth": self._flatten_queries(depth_out),
+            "pred_mask_coeffs": self._flatten_queries(mask_coeff_out),
+            "mask_protos": mask_protos,
             "depth_map": depth_map,
             "aux_outputs": aux_outputs,
         }
@@ -529,6 +567,7 @@ def build_rtdetr_n6_depth(cfg: dict, export_mode: bool = False) -> RTDETRN6Depth
         num_classes=int(mcfg.get("num_classes", 80)),
         img_size=int(mcfg.get("img_size", 256)),
         decoder_layers=int(mcfg.get("decoder_layers", 3)),
+        num_protos=int(mcfg.get("num_protos", 16)),
         max_depth_m=float(mcfg.get("max_depth_m", 10.0)),
         export_mode=export_mode,
     )

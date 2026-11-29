@@ -7,11 +7,12 @@ seed: 42
 
 # Model (STM32N6 Neural-ART NPU-native RT-DETR + Monocular Depth)
 model:
-  variant: small             # nano (~1.8M) | small (~3.6M) | base (~6.5M)
+  variant: small             # nano (~1.8M) | small (~4.8M) | base (~7.5M)
   img_size: 256              # 256x256 fits 100% in STM32N6 internal AXISRAM (0 PSRAM spill)
   num_classes: 80            # 80 for full COCO; set to 20 with robot_subset: true
   num_queries: 64            # 8x8 fixed DETR query grid (NMS-free, Hungarian matched)
-  decoder_layers: 3          # Iterative box + depth refinement layers
+  num_protos: 16             # Mask-RT-DETR prototype basis channels for exact object shape masks
+  decoder_layers: 3          # Iterative box + shape + depth refinement layers
   max_depth_m: 10.0          # Metric depth clamp in meters (10.0m indoor / 2.5m tabletop arm)
   min_depth_m: 0.10          # Minimum valid camera depth in meters
 
@@ -55,6 +56,7 @@ loss:
   weight_giou: 2.0
   weight_obj_depth: 2.5      # Per-query metric depth + uncertainty loss
   weight_dense_depth: 2.0    # Dense FastDepth head SI-Log + L1 + gradient loss
+  weight_mask: 2.0           # Mask-RT-DETR prototype shape mask loss (BCE + Soft Dice)
   aux_weight: 0.5            # Auxiliary supervision on intermediate decoder layers
 
 # Default Robot Camera Intrinsics & Hand-Eye Calibration (override for your arm!)

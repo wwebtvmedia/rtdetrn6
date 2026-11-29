@@ -146,6 +146,7 @@ class RTDETRDepthCriterion(nn.Module):
         weight_giou: float = 2.0,
         weight_obj_depth: float = 2.5,
         weight_dense_depth: float = 2.0,
+        weight_mask: float = 2.0,
         aux_weight: float = 0.5,
         vfl_alpha: float = 0.75,
         vfl_gamma: float = 2.0,
@@ -164,6 +165,7 @@ class RTDETRDepthCriterion(nn.Module):
         self.weight_giou = weight_giou
         self.weight_obj_depth = weight_obj_depth
         self.weight_dense_depth = weight_dense_depth
+        self.weight_mask = weight_mask
         self.aux_weight = aux_weight
         self.vfl_alpha = vfl_alpha
         self.vfl_gamma = vfl_gamma
@@ -227,11 +229,39 @@ class RTDETRDepthCriterion(nn.Module):
         else:
             loss_obj_depth = outputs["pred_depth"].sum() * 0.0
 
+        # Mask-RT-DETR prototype instance shape mask loss (BCE + Soft Dice)
+        loss_mask = outputs["pred_boxes"].sum() * 0.0
+        if "pred_mask_coeffs" in outputs and outputs.get("_mask_protos") is not None:
+            protos = outputs["_mask_protos"]  # [B, P, Hm, Wm]
+            mask_losses = []
+            for b, (src_i, tgt_j) in enumerate(indices):
+                if src_i.numel() == 0 or "obj_masks" not in targets[b]:
+                    continue
+                m_valid = targets[b].get("obj_mask_valid")
+                if m_valid is not None:
+                    keep_m = m_valid[tgt_j]
+                    if not keep_m.any():
+                        continue
+                    src_i = src_i[keep_m]
+                    tgt_j = tgt_j[keep_m]
+                coeffs = outputs["pred_mask_coeffs"][b, src_i]      # [K, P]
+                gt_m = targets[b]["obj_masks"][tgt_j].float()       # [K, Hm, Wm]
+                pred_m_logits = torch.einsum("kp,phw->khw", coeffs, protos[b])
+                bce_m = F.binary_cross_entropy_with_logits(pred_m_logits, gt_m)
+                pred_m_prob = pred_m_logits.sigmoid()
+                inter = (pred_m_prob * gt_m).sum(dim=(1, 2))
+                denom = pred_m_prob.sum(dim=(1, 2)) + gt_m.sum(dim=(1, 2)) + 1e-5
+                dice_m = (1.0 - (2.0 * inter + 1e-5) / denom).mean()
+                mask_losses.append(bce_m + dice_m)
+            if mask_losses:
+                loss_mask = torch.stack(mask_losses).mean()
+
         return {
             "loss_vfl": loss_vfl,
             "loss_bbox": loss_l1,
             "loss_giou": loss_giou,
             "loss_obj_depth": loss_obj_depth,
+            "loss_mask": loss_mask,
         }
 
     def _loss_dense_depth(
@@ -285,7 +315,10 @@ class RTDETRDepthCriterion(nn.Module):
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         num_boxes = float(max(1, sum(len(t["labels"]) for t in targets)))
 
-        main_losses = self._loss_det_layer(outputs, targets, num_boxes)
+        protos = outputs.get("mask_protos")
+        main_in = dict(outputs)
+        main_in["_mask_protos"] = protos
+        main_losses = self._loss_det_layer(main_in, targets, num_boxes)
         dense_depth_loss = self._loss_dense_depth(outputs["depth_map"], gt_depth_maps, gt_depth_masks)
 
         total = (
@@ -293,17 +326,21 @@ class RTDETRDepthCriterion(nn.Module):
             + self.weight_bbox * main_losses["loss_bbox"]
             + self.weight_giou * main_losses["loss_giou"]
             + self.weight_obj_depth * main_losses["loss_obj_depth"]
+            + self.weight_mask * main_losses["loss_mask"]
             + self.weight_dense_depth * dense_depth_loss
         )
 
         aux_total = total.new_tensor(0.0)
         for aux_out in outputs.get("aux_outputs", []):
-            aux_l = self._loss_det_layer(aux_out, targets, num_boxes)
+            aux_in = dict(aux_out)
+            aux_in["_mask_protos"] = protos
+            aux_l = self._loss_det_layer(aux_in, targets, num_boxes)
             aux_total = aux_total + (
                 self.weight_vfl * aux_l["loss_vfl"]
                 + self.weight_bbox * aux_l["loss_bbox"]
                 + self.weight_giou * aux_l["loss_giou"]
                 + self.weight_obj_depth * aux_l["loss_obj_depth"]
+                + self.weight_mask * aux_l["loss_mask"]
             )
 
         if outputs.get("aux_outputs"):
@@ -315,6 +352,7 @@ class RTDETRDepthCriterion(nn.Module):
             "loss_bbox": float(main_losses["loss_bbox"].detach().item()),
             "loss_giou": float(main_losses["loss_giou"].detach().item()),
             "loss_obj_depth": float(main_losses["loss_obj_depth"].detach().item()),
+            "loss_mask": float(main_losses["loss_mask"].detach().item()),
             "loss_dense_depth": float(dense_depth_loss.detach().item()),
         }
         return total, metrics

@@ -1,5 +1,7 @@
 #include "main.h"
-#ifdef REPRO_TEST
+#ifdef APP_RTDETR_CAMERA
+#include "app_rtdetr_camera.h"
+#elif defined(REPRO_TEST)
 #include "app_repro_test.h"
 #else
 #include "app_ai_display.h"
@@ -126,7 +128,15 @@ int main(void)
 
 
     NPU_RIF_Init();
-#ifdef REPRO_TEST
+#ifdef APP_RTDETR_CAMERA
+    App_RTDETR_Camera_Init();
+    uart_log("[INFO] Entering RT-DETR-N6 Camera + 3D Depth loop...\r\n");
+    while (1) {
+        GPIOO->ODR ^= (1UL << 1); /* Toggle Green */
+        App_RTDETR_Camera_Run();
+        check_firewalls();
+    }
+#elif defined(REPRO_TEST)
     App_Repro_Test_Init();
     uart_log("[INFO] Entering REPRO bisection loop...\\r\\n");
     while (1) {
@@ -314,7 +324,12 @@ void NPU_RIF_Init(void)
     HAL_RIF_RIMC_ConfigMasterAttributes(RIF_MASTER_INDEX_DMA2D, &master_conf);
     HAL_RIF_RIMC_ConfigMasterAttributes(RIF_MASTER_INDEX_LTDC1, &master_conf);
     HAL_RIF_RIMC_ConfigMasterAttributes(RIF_MASTER_INDEX_LTDC2, &master_conf);
+    HAL_RIF_RIMC_ConfigMasterAttributes(RIF_MASTER_INDEX_DCMIPP, &npu_master);
     HAL_RIF_RISC_SetSlaveSecureAttributes(RIF_RISC_PERIPH_INDEX_NPU,
+                                          RIF_ATTRIBUTE_SEC | RIF_ATTRIBUTE_PRIV);
+    HAL_RIF_RISC_SetSlaveSecureAttributes(RIF_RISC_PERIPH_INDEX_DCMIPP,
+                                          RIF_ATTRIBUTE_SEC | RIF_ATTRIBUTE_PRIV);
+    HAL_RIF_RISC_SetSlaveSecureAttributes(RIF_RISC_PERIPH_INDEX_CSI,
                                           RIF_ATTRIBUTE_SEC | RIF_ATTRIBUTE_PRIV);
     /* LTDC + DMA2D default to secure-only after reset; with the app running
      * non-secure that gates LTDC's output stage (registers R/W goes through

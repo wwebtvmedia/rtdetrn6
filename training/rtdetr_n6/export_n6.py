@@ -1,24 +1,18 @@
 #!/usr/bin/env python3
 """
-export_n6.py — Export RT-DETR-N6-Depth to FP32 ONNX, Static INT8 QDQ ONNX,
-               robot_calib.h, and compile directly via ST Edge AI 4.0 for STM32N6 NPU.
+export_n6.py — Unified PC & STM32N6 ONNX Export, Static INT8 QDQ Quantization,
+               and ST Edge AI 4.0 Neural-ART NPU Compiler.
 
-Pipeline:
-  1. Load trained checkpoint (`best.pt` EMA weights) or initialize from config for verification.
-  2. Export static-shape FP32 ONNX (opset 13, batch=1, BN folded into Conv).
-  3. Run Static INT8 QDQ quantization (per-channel Conv weights, QInt8 activations)
-     using real COCO validation images (or synthetic calibration data if --synthetic-calib).
-  4. Verify FP32 vs INT8 parity in ONNXRuntime (cosine similarity, MAE on boxes & depth).
-  5. Emit `robot_calib.h` for STM32N6 C firmware 3D backprojection.
-  6. Optionally invoke `/home/pc/opt/ST/STEdgeAI/4.0/Utilities/linux/stedgeai` to
-     generate STM32N6 Neural-ART NPU C code + `rtdetr_n6_atonbuf.xSPI2.raw` weight blob!
+Guarantees that the EXACT SAME Static INT8 QDQ ONNX model (`rtdetr_n6_depth_int8.onnx`)
+is tested on PC via ONNXRuntime (`test_camera_pc.py`) AND compiled for the STM32N6570-DK
+Neural-ART NPU via ST Edge AI 4.0!
 
-Usage:
-  python3 training/rtdetr_n6/export_n6.py \
-      --config training/configs/rtdetr_n6_coco_depth.yaml \
-      --checkpoint /workspace/runs/rtdetr_n6_coco_depth/best.pt \
-      --out-dir build/rtdetr_n6_export \
-      --compile-stedgeai
+Outputs in `--out-dir`:
+  1. `rtdetr_n6_depth_fp32.onnx`          — Static FP32 ONNX (6 outputs: box + shape + depth)
+  2. `rtdetr_n6_depth_int8.onnx`          — Static INT8 QDQ ONNX (identical model for PC & N6!)
+  3. `robot_calib.h`                      — Pinhole + 4x4 hand-eye C header for STM32N6
+  4. `st_ai_output_rtdetr_n6/`            — ST Edge AI 4.0 generated C code + NPU weight blob
+                                            (`rtdetr_n6_atonbuf.xSPI2.raw`) when `--compile-stedgeai`
 """
 
 from __future__ import annotations
@@ -28,7 +22,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import List, Optional
+from typing import List
 
 import numpy as np
 import onnx
@@ -40,6 +34,8 @@ from PIL import Image
 
 from model import build_rtdetr_n6_depth
 from robot_geometry import RobotArmProjector
+
+OUTPUT_NAMES = ["cls_logits", "boxes", "obj_depth", "depth_map", "mask_coeffs", "mask_protos"]
 
 
 class ImageFolderCalibReader(CalibrationDataReader):
@@ -80,14 +76,13 @@ def check_ort_parity(fp32_path: Path, int8_path: Path, img_size: int) -> None:
     sess_q = ort.InferenceSession(str(int8_path), providers=["CPUExecutionProvider"])
     out_f = sess_f.run(None, {"images": inp})
     out_q = sess_q.run(None, {"images": inp})
-    names = ["cls_logits", "boxes", "obj_depth", "depth_map"]
-    print("\n=== ONNXRuntime FP32 vs INT8 QDQ Parity ===")
-    for name, a, b in zip(names, out_f, out_q):
+    print("\n=== PC ONNXRuntime FP32 vs INT8 QDQ Parity (6 outputs: box + shape + depth) ===")
+    for name, a, b in zip(OUTPUT_NAMES, out_f, out_q):
         mae = float(np.mean(np.abs(a - b)))
         maxe = float(np.max(np.abs(a - b)))
         af, bf = a.reshape(-1), b.reshape(-1)
         cos = float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-12))
-        print(f"  {name:12s} shape={str(list(a.shape)):18s} | MAE={mae:.5f} | MaxErr={maxe:.5f} | CosSim={cos:.5f}")
+        print(f"  {name:12s} shape={str(list(a.shape)):20s} | MAE={mae:.5f} | MaxErr={maxe:.5f} | CosSim={cos:.5f}")
 
 
 def compile_with_stedgeai(
@@ -96,7 +91,7 @@ def compile_with_stedgeai(
     profile_spec: str,
     out_dir: Path,
     net_name: str = "rtdetr_n6",
-) -> None:
+) -> Path:
     if not os.path.isfile(stedgeai_bin):
         raise FileNotFoundError(f"stedgeai not found at {stedgeai_bin}")
 
@@ -118,7 +113,7 @@ def compile_with_stedgeai(
         "--workspace", str(ws_dir),
         "--output", str(stai_out),
     ]
-    print(f"\n=== Compiling for STM32N6 Neural-ART NPU ===\n  {' '.join(cmd)}")
+    print(f"\n=== Compiling Exact Same INT8 QDQ ONNX for STM32N6 Neural-ART NPU ===\n  {' '.join(cmd)}")
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         print(res.stdout[-3000:])
@@ -136,17 +131,19 @@ def compile_with_stedgeai(
     if raw_blob.exists():
         print(f"\n[OK] Generated STM32N6 NPU weight blob: {raw_blob} ({raw_blob.stat().st_size:,d} bytes)")
     print(f"[OK] Generated STM32N6 NPU C sources in: {stai_out}")
+    return stai_out
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Export & Quantize RT-DETR-N6-Depth for STM32N6 NPU")
+    ap = argparse.ArgumentParser(description="Export & Quantize RT-DETR-N6-Depth for PC & STM32N6 NPU")
     ap.add_argument("--config", type=str, default="training/configs/rtdetr_n6_coco_depth.yaml")
     ap.add_argument("--checkpoint", type=str, default=None, help="Path to best.pt (optional for architecture test)")
     ap.add_argument("--out-dir", type=str, default="build/rtdetr_n6_export")
-    ap.add_argument("--calib-dir", type=str, default=None, help="Directory of calibration RGB images (e.g. coco/val2017)")
+    ap.add_argument("--calib-dir", type=str, default=None, help="Directory of calibration RGB images (COCO val or PC camera captures)")
     ap.add_argument("--calib-samples", type=int, default=64)
     ap.add_argument("--synthetic-calib", action="store_true", help="Use synthetic calibration data (fast verification)")
     ap.add_argument("--compile-stedgeai", action="store_true", help="Run stedgeai 4.0 to generate STM32N6 C + NPU blob")
+    ap.add_argument("--sync-firmware", action="store_true", help="Copy robot_calib.h into stm32n6_app/App/ and NPU C files to st_ai_output_rtdetr_n6/")
     ap.add_argument("--variant", type=str, default=None, choices=["nano", "small", "base"])
     args = ap.parse_args()
 
@@ -175,7 +172,7 @@ def main() -> None:
         model.load_state_dict(sd, strict=True)
         print(f"[INFO] Loaded weights from {args.checkpoint} (EMA={'ema' in ckpt})")
     else:
-        print("[INFO] No checkpoint provided — exporting randomly initialized model for NPU compiler test.")
+        print("[INFO] No checkpoint provided — exporting randomly initialized model for NPU verification.")
 
     # 1. Export FP32 ONNX
     fp32_path = out_dir / "rtdetr_n6_depth_fp32.onnx"
@@ -187,13 +184,13 @@ def main() -> None:
         opset_version=int(cfg.get("export", {}).get("opset", 13)),
         do_constant_folding=True,
         input_names=["images"],
-        output_names=["cls_logits", "boxes", "obj_depth", "depth_map"],
+        output_names=OUTPUT_NAMES,
         dynamo=False,
     )
     onnx.checker.check_model(str(fp32_path))
     print(f"[OK] Exported FP32 ONNX: {fp32_path} ({fp32_path.stat().st_size:,d} bytes)")
 
-    # 2. Static INT8 QDQ Quantization
+    # 2. Static INT8 QDQ Quantization (identical model for PC ORT & STM32N6 NPU!)
     int8_path = out_dir / "rtdetr_n6_depth_int8.onnx"
     if not args.synthetic_calib and args.calib_dir and os.path.isdir(args.calib_dir):
         imgs = sorted(
@@ -216,7 +213,7 @@ def main() -> None:
     )
     print(f"[OK] Quantized INT8 QDQ ONNX: {int8_path} ({int8_path.stat().st_size:,d} bytes)")
 
-    # 3. Parity check
+    # 3. PC Parity check
     check_ort_parity(fp32_path, int8_path, img_size)
 
     # 4. Emit STM32N6 C calibration header
@@ -226,12 +223,23 @@ def main() -> None:
     print(f"[OK] Emitted STM32N6 robot 3D calibration header: {calib_h}")
 
     # 5. Optional ST Edge AI 4.0 compilation for STM32N6 Neural-ART NPU
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    stai_out = None
     if args.compile_stedgeai:
         ecfg = cfg.get("export", {})
         stedgeai_bin = ecfg.get("stedgeai_bin", "/home/pc/opt/ST/STEdgeAI/4.0/Utilities/linux/stedgeai")
-        repo_root = Path(__file__).resolve().parent.parent.parent
         prof_default = f"allmems--O3@{repo_root / 'profiles' / 'neural_art_gen_npu.json'}"
-        compile_with_stedgeai(int8_path, stedgeai_bin, prof_default, out_dir, net_name="rtdetr_n6")
+        stai_out = compile_with_stedgeai(int8_path, stedgeai_bin, prof_default, out_dir, net_name="rtdetr_n6")
+
+    if args.sync_firmware:
+        shutil.copy2(calib_h, repo_root / "stm32n6_app" / "App" / "robot_calib.h")
+        print(f"[SYNC] Copied robot_calib.h -> {repo_root / 'stm32n6_app' / 'App' / 'robot_calib.h'}")
+        if stai_out and stai_out.exists():
+            dst_stai = repo_root / "st_ai_output_rtdetr_n6"
+            if dst_stai.exists():
+                shutil.rmtree(dst_stai)
+            shutil.copytree(stai_out, dst_stai)
+            print(f"[SYNC] Copied NPU C output -> {dst_stai}")
 
 
 if __name__ == "__main__":

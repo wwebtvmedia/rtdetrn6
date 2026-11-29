@@ -15,6 +15,9 @@ transformers>=4.44.0
 accelerate>=0.30.0
 huggingface_hub>=0.23.0
 
-# ONNX Export & Static INT8 QDQ Quantization for STM32N6
+# ONNX Export & Static INT8 QDQ Quantization (PC & STM32N6)
 onnx>=1.15.0
 onnxruntime>=1.17.0
+
+# Live PC Camera Testing
+opencv-python>=4.8.0
