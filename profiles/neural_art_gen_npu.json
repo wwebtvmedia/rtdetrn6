@@ -1,0 +1,23 @@
+{
+    "Globals": {
+    },
+    "Profiles": {
+        // Project-local NPU profile for the 3 generator segments (netA/netB/netC).
+        //
+        // WHY THIS EXISTS: the stock STM32N6xx profile hands the NPU the WHOLE
+        // PSRAM as activation scratch ("hyperRAM" offset=0x90000000 size=32MB).
+        // The firmware's .psram_bss (LCD framebuffer + netA/B/C I/O buffers) also
+        // lives at 0x90000000, so the NPU streamed activation writes straight
+        // through the framebuffer -> "green lines fill the screen then black".
+        //
+        // FIX: split PSRAM. Firmware keeps 0x90000000-0x91000000 (matches the
+        // linker PSRAM region LENGTH=16M); the NPU activation arena is moved to
+        // 0x91000000-0x92000000 (see stm32n6_gen_npu.mpool, hyperRAM offset).
+        // The two windows are now disjoint, so no NPU epoch can touch the
+        // framebuffer. Used by scripts/deploy_to_stm32n6.sh when DEPLOY_NPU=1.
+        "allmems--O3" : {
+            "memory_pool": "stm32n6_gen_npu.mpool",
+            "options": "--native-float --cache-maintenance --Ocache-opt --enable-virtual-mem-pools --Os --optimization 3 --Oauto-sched"
+        }
+    }
+}

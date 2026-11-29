@@ -1,0 +1,17 @@
+{
+    "Globals": {},
+    "Profiles": {
+        "v-o1": {
+            "memory_pool": "/home/pc/opt/ST/STEdgeAI/4.0/Utilities/linux/targets/stm32/resources/NPU/STM32N6xx/stm32n6.mpool",
+            "options": "--native-float --cache-maintenance --Ocache-opt --enable-virtual-mem-pools --Os --optimization 1 --Oauto-sched"
+        },
+        "v-o2": {
+            "memory_pool": "/home/pc/opt/ST/STEdgeAI/4.0/Utilities/linux/targets/stm32/resources/NPU/STM32N6xx/stm32n6.mpool",
+            "options": "--native-float --cache-maintenance --Ocache-opt --enable-virtual-mem-pools --Os --optimization 2 --Oauto-sched"
+        },
+        "v-auto": {
+            "memory_pool": "/home/pc/opt/ST/STEdgeAI/4.0/Utilities/linux/targets/stm32/resources/NPU/STM32N6xx/stm32n6.mpool",
+            "options": "--native-float --cache-maintenance --Ocache-opt --enable-virtual-mem-pools --Os --Oauto"
+        }
+    }
+}

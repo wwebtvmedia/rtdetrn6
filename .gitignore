@@ -1,0 +1,24 @@
+# Build outputs
+build/
+fsbl/build/
+stm32n6_app/build/
+stm32n6_app/rescue/build/
+*.o
+*.d
+*.elf
+*.map
+*.su
+
+# ST Edge AI workspaces & generated weights
+workspace*/
+st_ai_output*/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Logs and dumps
+*.log
+dump_*.bin
