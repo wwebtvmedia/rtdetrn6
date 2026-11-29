@@ -167,6 +167,7 @@ def stage_files(local_root: Path, staging_dir: Path, include_n6_artifacts: bool)
         candidates = [
             REPO_ROOT / "st_ai_output_rtdetr_n6" / "rtdetr_n6_atonbuf.xSPI2.raw",
             REPO_ROOT / "st_ai_output_rtdetr_n6" / "rtdetr_n6_generate_report.txt",
+            REPO_ROOT / "build" / "rtdetr_n6_cam_trusted.bin",
             REPO_ROOT / "stm32n6_app" / "build" / "rtdetr_n6_cam_trusted.bin",
             REPO_ROOT / "stm32n6_app" / "App" / "robot_calib.h",
         ]

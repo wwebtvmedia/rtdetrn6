@@ -42,6 +42,10 @@ case "$MODE" in
   push-hf)
     python3 "$REPO_ROOT/training/rtdetr_n6/push_to_hf.py" --repo-id "${2:-$HF_REPO_ID}" --local-root "$LOG_DIR" $([ "$HF_PRIVATE" = "1" ] && echo "--private")
     ;;
+  deploy)
+    shift || true
+    bash "$REPO_ROOT/scripts/download_test_compile_n6.sh" "$@"
+    ;;
   start)
     if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
       echo "[INFO] Monitor already running (PID $(cat "$PID_FILE"))."

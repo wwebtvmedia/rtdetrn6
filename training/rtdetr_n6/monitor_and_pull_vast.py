@@ -257,45 +257,22 @@ def write_report(
 
 
 def compile_n6_locally(stage2_dir: Path, stage1_dir: Path) -> None:
-    """Compile the best available pulled checkpoint for STM32N6 Neural-ART NPU + build signed firmware."""
-    if (stage2_dir / "best.pt").exists():
-        ckpt = stage2_dir / "best.pt"
-        cfg = REPO_ROOT / "training" / "configs" / "rtdetr_n6_digital_twin_finetune.yaml"
-        calib_flag = ["--synthetic-calib", "--calib-samples", "32"]
-    elif (stage1_dir / "best.pt").exists():
-        ckpt = stage1_dir / "best.pt"
-        cfg = REPO_ROOT / "training" / "configs" / "rtdetr_n6_coco_depth.yaml"
-        calib_flag = ["--synthetic-calib", "--calib-samples", "32"]
-    else:
-        print("[N6-BUILD] No best.pt found locally yet — skipping N6 compile.", flush=True)
+    """Export FP32/INT8 ONNX, run PC ONNX inference test, compile via ST Edge AI 4.0 & build signed STM32N6 firmware."""
+    if not (stage2_dir / "best.pt").exists() and not (stage1_dir / "best.pt").exists():
+        print("[N6-BUILD] No best.pt found locally yet — skipping ONNX test & N6 compile.", flush=True)
         return
 
-    print(f"[N6-BUILD] Exporting & compiling {ckpt} via ST Edge AI 4.0...", flush=True)
+    print("[N6-BUILD] Running download_test_compile_n6.sh --from local (ONNX export + PC inference test + ST Edge AI 4.0 + N6 firmware)...", flush=True)
     rc, out, err = run_cmd(
-        [
-            sys.executable,
-            str(REPO_ROOT / "training" / "rtdetr_n6" / "export_n6.py"),
-            "--config", str(cfg),
-            "--checkpoint", str(ckpt),
-            *calib_flag,
-            "--out-dir", str(REPO_ROOT / "build" / "rtdetr_n6_export"),
-            "--compile-stedgeai",
-            "--sync-firmware",
-        ],
-        timeout=600,
+        ["bash", str(REPO_ROOT / "scripts" / "download_test_compile_n6.sh"), "--from", "local"],
+        timeout=900,
     )
-    print(out[-2000:], flush=True)
+    if out:
+        print(out[-2500:], flush=True)
     if rc != 0:
-        print(f"[N6-BUILD][ERR] export_n6.py failed ({rc}): {err[-1000:]}", flush=True)
-        return
-
-    print("[N6-BUILD] Building & signing STM32N6 camera firmware...", flush=True)
-    rc2, out2, err2 = run_cmd(["bash", str(REPO_ROOT / "scripts" / "build_rtdetr_n6.sh")], timeout=300)
-    print(out2[-1500:], flush=True)
-    if rc2 != 0:
-        print(f"[N6-BUILD][ERR] build_rtdetr_n6.sh failed ({rc2}): {err2[-1000:]}", flush=True)
+        print(f"[N6-BUILD][ERR] download_test_compile_n6.sh failed ({rc}): {err[-1000:]}", flush=True)
     else:
-        print("[N6-BUILD][OK] STM32N6 camera firmware & NPU weights ready to flash!", flush=True)
+        print("[N6-BUILD][OK] ONNX inference test, ST Edge AI 4.0 compile & signed STM32N6 firmware ready!", flush=True)
 
 
 def run_cycle(args) -> bool:
