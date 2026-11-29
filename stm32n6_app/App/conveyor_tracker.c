@@ -266,9 +266,13 @@ bool conveyor_tracker_plan_intercept(
             p_pred[2] += cfg->belt_dir[2] * shift;
             s_pred = cfg->pick_window_s_min;
         } else {
-            float dx = p_now[0] - arm_ee_pos_m[0];
-            float dy = p_now[1] - arm_ee_pos_m[1];
-            if (sqrtf(dx * dx + dy * dy) < 0.045f &&
+            float dxn = p_now[0] - arm_ee_pos_m[0];
+            float dyn = p_now[1] - arm_ee_pos_m[1];
+            float dxp = p_pred[0] - arm_ee_pos_m[0];
+            float dyp = p_pred[1] - arm_ee_pos_m[1];
+            float xy_now = sqrtf(dxn * dxn + dyn * dyn);
+            float xy_pred = sqrtf(dxp * dxp + dyp * dyp);
+            if ((xy_now < 0.055f || xy_pred < 0.035f) &&
                 arm_ee_pos_m[2] <= (p_now[2] + cfg->approach_z_offset_m + 0.04f)) {
                 st = CONVEYOR_STATE_SYNC_GRASP;
             } else {

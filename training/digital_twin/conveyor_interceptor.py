@@ -281,6 +281,9 @@ class ConveyorInterceptPlanner:
                 t_star = 0.5 * t_star + 0.5 * t_next
 
             s_pred = self.belt_abscissa(p_pred)
+            # Switch to SYNC_GRASP once arm has intercepted the object's XY corridor at hover height
+            xy_now = float(np.linalg.norm(p_now[:2] - ee[:2]))
+            xy_pred = float(np.linalg.norm(p_pred[:2] - ee[:2]))
             if s_pred > self.cfg.pick_window_s_max:
                 state = "MISSED"
             elif s_pred < self.cfg.pick_window_s_min:
@@ -288,15 +291,15 @@ class ConveyorInterceptPlanner:
                 # Clamp hover wait position to upstream boundary of picking window
                 p_pred = p_pred + self.u_belt * (self.cfg.pick_window_s_min - s_pred)
                 s_pred = self.cfg.pick_window_s_min
-            elif (
-                float(np.linalg.norm(p_now[:2] - ee[:2])) < 0.045
-                and ee[2] <= p_now[2] + self.cfg.approach_z_offset_m + 0.04
-            ):
+            elif (xy_now < 0.055 or xy_pred < 0.035) and ee[2] <= p_now[2] + self.cfg.approach_z_offset_m + 0.04:
                 state = "SYNC_GRASP"
             else:
                 state = "INTERCEPT"
 
-            p_approach = p_pred + np.array([0.0, 0.0, self.cfg.approach_z_offset_m], dtype=np.float64)
+            # Blend approach point toward p_now as arm closes in to avoid overshooting ahead of object
+            blend = float(np.clip(xy_now / 0.25, 0.0, 1.0))
+            p_hover_xy = (1.0 - blend) * p_now + blend * p_pred
+            p_approach = p_hover_xy + np.array([0.0, 0.0, self.cfg.approach_z_offset_m], dtype=np.float64)
             plan = InterceptPlan(
                 track_id=tr.track_id,
                 class_name=tr.class_name,
