@@ -44,6 +44,7 @@ SCORE_THRESH="0.25"
 SKIP_INFER=0
 SKIP_N6_COMPILE=0
 DO_FLASH=0
+DO_ANDROID=0
 
 usage() {
   cat <<EOF
@@ -60,6 +61,7 @@ Usage: $0 [options]
   --score-thresh <float>    Detection score threshold (default: 0.25)
   --skip-infer              Skip PC ONNX inference test
   --skip-n6                 Skip ST Edge AI 4.0 + STM32N6 firmware compilation
+  --android                 Also bundle INT8 ONNX & build Android camera/video-fusion APK
   --flash                   Flash FSBL + NPU weights + signed firmware to STM32N6570-DK
   -h, --help                Show this help
 EOF
@@ -79,6 +81,7 @@ while [[ $# -gt 0 ]]; do
     --score-thresh) SCORE_THRESH="$2"; shift 2 ;;
     --skip-infer) SKIP_INFER=1; shift ;;
     --skip-n6) SKIP_N6_COMPILE=1; shift ;;
+    --android) DO_ANDROID=1; shift ;;
     --flash) DO_FLASH=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo_error "Unknown option: $1" ;;
@@ -275,6 +278,11 @@ else
   echo_info "=== [STEP 5/5] Flash skipped (pass --flash to program STM32N6570-DK) ==="
 fi
 
+if [ "$DO_ANDROID" = "1" ]; then
+  echo_info "=== [ANDROID] Building Android Camera + Video Fusion APK with latest INT8 ONNX ==="
+  bash "$SCRIPT_DIR/build_android_apk.sh" --onnx "$INT8_ONNX"
+fi
+
 echo ""
 echo_success "================================================================="
 echo_success " ALL DONE! Generated Artifacts:"
@@ -286,4 +294,6 @@ echo_info    "   INT8 ONNX   : $INT8_ONNX"
   echo_info "   NPU Weights : $REPO_ROOT/st_ai_output_rtdetr_n6/rtdetr_n6_atonbuf.xSPI2.raw"
 [ -f "$REPO_ROOT/build/rtdetr_n6_cam_trusted.bin" ] && \
   echo_info "   N6 Firmware : $REPO_ROOT/build/rtdetr_n6_cam_trusted.bin"
+[ -f "$REPO_ROOT/build/rtdetr_n6_depth_android.apk" ] && \
+  echo_info "   Android APK : $REPO_ROOT/build/rtdetr_n6_depth_android.apk"
 echo_success "================================================================="

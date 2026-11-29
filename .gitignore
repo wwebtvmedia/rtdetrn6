@@ -23,3 +23,9 @@ __pycache__/
 *.log
 dump_*.bin
 remote_runs/
+
+# Android Gradle caches, build outputs & bundled ONNX binary
+android_app/.gradle/
+android_app/app/build/
+android_app/local.properties
+android_app/app/src/main/assets/*.onnx
