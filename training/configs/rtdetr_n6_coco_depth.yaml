@@ -1,0 +1,81 @@
+# ==============================================================================
+# RT-DETR-N6-Depth Configuration — COCO 2017 + Metric Depth for Robot Arm (STM32N6)
+# ==============================================================================
+
+experiment_name: rtdetr_n6_small_coco_depth
+seed: 42
+
+# Model (STM32N6 Neural-ART NPU-native RT-DETR + Monocular Depth)
+model:
+  variant: small             # nano (~1.8M) | small (~3.6M) | base (~6.5M)
+  img_size: 256              # 256x256 fits 100% in STM32N6 internal AXISRAM (0 PSRAM spill)
+  num_classes: 80            # 80 for full COCO; set to 20 with robot_subset: true
+  num_queries: 64            # 8x8 fixed DETR query grid (NMS-free, Hungarian matched)
+  decoder_layers: 3          # Iterative box + depth refinement layers
+  max_depth_m: 10.0          # Metric depth clamp in meters (10.0m indoor / 2.5m tabletop arm)
+  min_depth_m: 0.10          # Minimum valid camera depth in meters
+
+# Dataset (COCO 2017 + Depth Anything V2 Metric Indoor pseudo-depth or RGB-D)
+data:
+  coco_root: /workspace/datasets/coco2017
+  depth_root: /workspace/datasets/coco2017/depth_metric_indoor
+  train_ann: annotations/instances_train2017.json
+  val_ann: annotations/instances_val2017.json
+  robot_subset: false        # Set true to filter to 20 tabletop graspable COCO classes
+  num_workers: 8
+  pin_memory: true
+
+# Training Hyperparameters (tuned for Vast.ai RTX 3090 / 4090 / A100 / 3060)
+train:
+  epochs: 72
+  batch_size: 64             # Reduce to 32 on 12GB GPU (RTX 3060)
+  grad_accum_steps: 1
+  lr: 4.0e-4
+  backbone_lr_mult: 0.25
+  weight_decay: 1.0e-4
+  warmup_epochs: 3
+  min_lr: 1.0e-6
+  clip_grad_norm: 1.0
+  amp: true
+  amp_dtype: bf16            # bf16 on Ampere/Ada/Hopper, auto-falls back to fp16
+  ema_decay: 0.999
+  eval_every: 2
+  save_every: 5
+  vis_every: 2
+  output_dir: /workspace/runs/rtdetr_n6_coco_depth
+
+# Multi-Task Loss Weights (RT-DETR Hungarian + MonoDETR Uncertainty + Dense SI-Log)
+loss:
+  matcher_cls: 2.0
+  matcher_bbox: 5.0
+  matcher_giou: 2.0
+  matcher_depth: 1.5
+  weight_vfl: 1.5
+  weight_bbox: 5.0
+  weight_giou: 2.0
+  weight_obj_depth: 2.5      # Per-query metric depth + uncertainty loss
+  weight_dense_depth: 2.0    # Dense FastDepth head SI-Log + L1 + gradient loss
+  aux_weight: 0.5            # Auxiliary supervision on intermediate decoder layers
+
+# Default Robot Camera Intrinsics & Hand-Eye Calibration (override for your arm!)
+robot_camera:
+  raw_width: 640
+  raw_height: 480
+  fx: 600.0
+  fy: 600.0
+  cx: 320.0
+  cy: 240.0
+  # 4x4 homogeneous transform T_base_cam (camera frame -> robot base frame, meters)
+  # Default: eye-to-hand camera mounted 0.65m above table, tilted 45 deg downward
+  T_base_cam:
+    - [ 1.0,  0.0,    0.0,    0.0 ]
+    - [ 0.0, -0.7071, 0.7071, -0.45 ]
+    - [ 0.0, -0.7071,-0.7071,  0.65 ]
+    - [ 0.0,  0.0,    0.0,    1.0 ]
+
+# Export & STM32N6 Quantization
+export:
+  opset: 13
+  calib_samples: 128
+  stedgeai_bin: /home/pc/opt/ST/STEdgeAI/4.0/Utilities/linux/stedgeai
+  neural_art_profile: allmems--O3@profiles/neural_art_gen_npu.json
