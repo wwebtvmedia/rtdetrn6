@@ -1,0 +1,110 @@
+================================================================================
+                    HOW TO TRAIN: ENHANCED OPTIMAL TRANSPORT
+          (Decoupled 2-Rectified Flow Generative Image Model on STL-10)
+================================================================================
+
+1. SERVER & ENVIRONMENT SETUP
+--------------------------------------------------------------------------------
+- Remote GPU Server : Vast.ai (NVIDIA GeForce RTX 3060 12GB VRAM)
+- SSH Connection    : ssh -p 24850 -o StrictHostKeyChecking=no root@ssh8.vast.ai
+- Remote Code Root  : /root/sbridge
+- Python Environment: PyTorch 2.x, CUDA 12.6, Torchvision, NumPy
+
+--------------------------------------------------------------------------------
+2. ARCHITECTURE OVERVIEW & CONSTRAINTS
+--------------------------------------------------------------------------------
+- Latent Space      : 8 x 12 x 12 = 1,152 floats (24x compression from 96x96x3)
+- Champion VAE      : /root/sbridge/ckpt_archive/best_probe_ep390.pt (25.31 dB PSNR)
+- Decoder Partition : netA -> Attention1 (dec2) -> netB -> Attention2 (dec5) -> netC
+- Drift Model       : 10-Block Modular Network (v_theta vector field)
+- Sampling          : 10 Euler Steps on STM32N6 Neural-ART NPU (CFG = 2.5 - 3.0)
+
+--------------------------------------------------------------------------------
+3. STEP-BY-STEP TRAINING WORKFLOW
+--------------------------------------------------------------------------------
+
+STEP 1: PRECOMPUTE LATENT MANIFOLD (FREEZE VAE)
+------------------------------------------------
+Extract static latents from the 25.31 dB Champion VAE to avoid moving-target
+lead-lag instability:
+
+    python3 /root/sbridge/scripts/extract_latents_offline.py
+
+Output:
+  - /root/sbridge/data/precomputed_ep390/train_latents.pt (20,000 augmented)
+  - /root/sbridge/data/precomputed_ep390/test_latents.pt  (8,000 clean test)
+
+
+STEP 2: TRAIN STAGE-1 RECTIFIED FLOW (1-RF)
+--------------------------------------------
+Train Drift network on straight-line Optimal Transport trajectories between
+noise z0 ~ N(0, 0.8^2 I) and data latents z1:
+
+    python3 /root/sbridge/scripts/train_rectified_flow_extended.py
+
+Output:
+  - Checkpoint: /root/sbridge/watch/best_rflow.pt (Loss ~ 0.808)
+  - Progression grids: /root/sbridge/stats/rflow/gen_rflow_ep*.png
+
+
+STEP 3: TRAIN FULL CONSISTENCY 2-RECTIFIED FLOW (REFLOW - ACTIVE PIPELINE)
+-------------------------------------------------------------------------
+Generate 30,000 deterministic (z0 -> z1*) ODE pairs using the Stage-1 model,
+combine with 40,000 ground-truth latents (70k total), and train 2-RF to eliminate
+trajectory curvature and crossing paths:
+
+    nohup python3 -u /root/sbridge/scripts/train_full_consistent_rflow.py \
+      > /root/sbridge/stats/rflow_full/stdout.log 2>&1 &
+
+Key Training Parameters:
+  - Total Epochs   : 300
+  - Batch Size     : 256
+  - Optimizer      : AdamW (lr = 2e-4 -> 1e-6 via CosineAnnealingLR)
+  - CFG Dropout    : 15% (label = 10 for unconditional)
+  - Loss Function  : MSE on velocity field v = z1 - z0
+
+
+STEP 4: LIVE MONITORING & LOGGING
+----------------------------------
+View active training progress and GPU status:
+
+    # View live training logs:
+    tail -f /root/sbridge/stats/rflow_full/training.log
+
+    # Check GPU utilization:
+    nvidia-smi
+
+    # View generated sample grids (saved every 5 epochs):
+    ls -lt /root/sbridge/stats/rflow_full/gen_full_ep*.png
+
+--------------------------------------------------------------------------------
+4. DIAGNOSTIC INFERENCE & QUALITY BENCHMARKING
+--------------------------------------------------------------------------------
+Run quantitative evaluation (PSNR, SSIM, FID, and CFG sweep) on the trained model:
+
+    python3 /root/sbridge/scripts/diag_inference.py \
+      --ckpt /root/sbridge/watch/best_rflow.pt \
+      --out /root/sbridge/stats/diag_rflow \
+      --n 16
+
+Recommended Inference Settings:
+  - Steps          : 10 Euler Steps (dt = 0.10)
+  - Initial Noise  : z0 ~ N(0, 0.80^2 I)
+  - CFG Guidance   : 2.5 to 3.0
+  - Dynamic Clamp  : [-5.0, 5.0]
+
+--------------------------------------------------------------------------------
+5. EXPORT FOR STM32N6 NPU DEPLOYMENT
+--------------------------------------------------------------------------------
+Export the partitioned decoder and 10-block drift network for compilation via
+ST.Edge AI Core:
+
+    python3 /root/sbridge/export_for_stm32.py \
+      --ckpt /root/sbridge/watch/best_rflow.pt
+
+This produces:
+  1. Drift blocks ONNX files (drift_head.onnx, drift_down1.onnx, ..., drift_tail.onnx)
+  2. Decoder segments ONNX files (netA.onnx, netB.onnx, netC.onnx)
+  3. C weight arrays and headers ready for STM32Cube.AI / Neural-ART NPU.
+
+================================================================================
