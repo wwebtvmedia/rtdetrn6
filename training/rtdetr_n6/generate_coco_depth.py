@@ -67,7 +67,14 @@ class RawImageListDataset(Dataset):
         info = self.pending[idx]
         img = Image.open(self.img_dir / info["file_name"]).convert("RGB")
         w, h = img.size
-        inputs = self.processor(images=img, return_tensors="pt")
+        # Fixed 518x518 (exact 37x14 DINOv2 patch multiple) so all COCO aspect ratios batch cleanly
+        img_sq = img.resize((518, 518), Image.BILINEAR)
+        inputs = self.processor(
+            images=img_sq,
+            size={"height": 518, "width": 518},
+            keep_aspect_ratio=False,
+            return_tensors="pt",
+        )
         return {
             "pixel_values": inputs["pixel_values"].squeeze(0),
             "file_name": info["file_name"],
