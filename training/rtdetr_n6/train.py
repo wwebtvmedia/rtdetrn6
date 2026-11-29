@@ -39,6 +39,19 @@ import yaml
 from PIL import Image, ImageDraw
 from torch.utils.data import DataLoader
 
+# Avoid EMFILE ("Too many open files") in Docker/Vast.ai DataLoader workers when
+# passing per-image target dicts with 7+ tensors across batch_size=64.
+try:
+    torch.multiprocessing.set_sharing_strategy("file_system")
+except RuntimeError:
+    pass
+try:
+    import resource
+    _soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (min(65536, _hard), _hard))
+except Exception:
+    pass
+
 from dataset import (
     COCODepthDataset,
     SyntheticCOCODepthDataset,
