@@ -18,16 +18,16 @@ object RobotClassLabels {
         "banana",
         "apple",
         "orange",
-        "chair",
-        "potted plant",
-        "laptop",
+        "sports ball",
         "mouse",
         "remote",
         "keyboard",
         "cell phone",
         "book",
         "clock",
-        "scissors"
+        "vase",
+        "scissors",
+        "toothbrush"
     )
 
     val COLORS: IntArray = intArrayOf(
