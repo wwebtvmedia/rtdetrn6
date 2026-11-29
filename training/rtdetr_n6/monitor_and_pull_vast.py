@@ -352,6 +352,20 @@ def run_cycle(args) -> bool:
     if finished or low_credit:
         if args.auto_compile_n6:
             compile_n6_locally(stage2_local, stage1_local)
+        if args.push_hf_repo:
+            print(f"[{ts}] [HF-PUSH] Uploading final artifacts to Hugging Face repo '{args.push_hf_repo}'...", flush=True)
+            hf_cmd = [
+                sys.executable, str(REPO_ROOT / "training" / "rtdetr_n6" / "push_to_hf.py"),
+                "--repo-id", args.push_hf_repo,
+                "--local-root", str(args.local_root),
+            ]
+            if args.hf_private:
+                hf_cmd.append("--private")
+            rc_hf, out_hf, err_hf = run_cmd(hf_cmd, timeout=900)
+            if out_hf:
+                print(out_hf[-1500:], flush=True)
+            if rc_hf != 0:
+                print(f"[{ts}] [HF-PUSH][ERR] push_to_hf.py failed ({rc_hf}): {err_hf[-1000:]}", flush=True)
         if args.auto_stop_on_done and args.instance_id and (stage2_done or low_credit):
             vast_bin = shutil.which("vastai") or str(Path.home() / ".local" / "bin" / "vastai")
             print(f"[{ts}] [AUTO-STOP] Stopping Vast.ai instance {args.instance_id} to preserve credit...", flush=True)
@@ -375,6 +389,8 @@ def main() -> None:
     ap.add_argument("--once", action="store_true", help="Run a single check + pull + report and exit")
     ap.add_argument("--auto-compile-n6", action="store_true", help="Auto-compile pulled best.pt for STM32N6 on finish")
     ap.add_argument("--auto-stop-on-done", action="store_true", help="Auto-stop Vast.ai instance once Stage 2 finishes or low credit")
+    ap.add_argument("--push-hf-repo", default=os.environ.get("HF_REPO_ID", ""), help="Hugging Face repo ID to push artifacts to when training finishes")
+    ap.add_argument("--hf-private", action="store_true", help="Create/push to a private Hugging Face repo")
     args = ap.parse_args()
 
     Path(args.local_root).mkdir(parents=True, exist_ok=True)
