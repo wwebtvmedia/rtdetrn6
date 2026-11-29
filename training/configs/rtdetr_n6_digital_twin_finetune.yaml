@@ -1,0 +1,80 @@
+# ==============================================================================
+# Stage-2 Fine-Tuning Config: Eye-in-Hand Robot Arm Digital Twin (After COCO!)
+#
+# Transfers Stage-1 COCO + Depth Anything V2 pretrained weights into a
+# millimeter-accurate eye-in-hand wrist-camera robot arm environment (0.08..2.5m).
+# ==============================================================================
+
+experiment_name: rtdetr_n6_small_digital_twin_eye_in_hand
+seed: 101
+
+model:
+  variant: small
+  img_size: 256
+  num_classes: 20            # 20 graspable robot-arm COCO classes (matches Stage-1 --robot-subset!)
+  num_queries: 64
+  num_protos: 16
+  decoder_layers: 3
+  max_depth_m: 2.5           # High-resolution metric depth range for tabletop robot arm (0.08m - 2.5m!)
+  min_depth_m: 0.08
+
+data:
+  coco_root: /workspace/datasets/robot_digital_twin
+  depth_root: /workspace/datasets/robot_digital_twin/depth_metric_exact
+  train_ann: annotations/instances_train2017_with_depth.json
+  val_ann: annotations/instances_val2017_with_depth.json
+  robot_subset: true
+  num_workers: 6
+  pin_memory: true
+
+train:
+  epochs: 30
+  batch_size: 64
+  grad_accum_steps: 1
+  lr: 1.5e-4                 # Fine-tuning learning rate (lower than Stage-1 COCO 4e-4)
+  backbone_lr_mult: 0.20     # Preserve rich COCO visual features in backbone!
+  weight_decay: 1.0e-4
+  warmup_epochs: 2
+  min_lr: 1.0e-6
+  clip_grad_norm: 1.0
+  amp: true
+  amp_dtype: bf16
+  ema_decay: 0.998
+  eval_every: 2
+  save_every: 5
+  vis_every: 2
+  output_dir: /workspace/runs/rtdetr_n6_digital_twin
+
+loss:
+  matcher_cls: 2.0
+  matcher_bbox: 5.0
+  matcher_giou: 2.0
+  matcher_depth: 2.0
+  weight_vfl: 1.5
+  weight_bbox: 5.0
+  weight_giou: 2.0
+  weight_obj_depth: 3.5      # Emphasize millimeter-accurate per-object depth for grasping!
+  weight_dense_depth: 2.5
+  weight_mask: 2.5           # Sharp shape masks for accurate PCA grasp orientation!
+  aux_weight: 0.5
+
+# Eye-in-hand wrist camera default intrinsics (320x240, 58 deg vertical FOV)
+robot_camera:
+  raw_width: 320
+  raw_height: 240
+  fx: 216.2
+  fy: 216.2
+  cx: 160.0
+  cy: 120.0
+  # Default scan-pose wrist extrinsics (overridden dynamically by live arm FK T_base_cam(q)!)
+  T_base_cam:
+    - [ 0.0,  1.0,  0.0,  0.46 ]
+    - [ 1.0,  0.0,  0.0,  0.00 ]
+    - [ 0.0,  0.0, -1.0,  0.62 ]
+    - [ 0.0,  0.0,  0.0,  1.00 ]
+
+export:
+  opset: 13
+  calib_samples: 128
+  stedgeai_bin: /home/pc/opt/ST/STEdgeAI/4.0/Utilities/linux/stedgeai
+  neural_art_profile: allmems--O3@profiles/neural_art_gen_npu.json

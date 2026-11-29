@@ -35,6 +35,7 @@ BATCH_SIZE="${BATCH_SIZE:-64}"
 EPOCHS="${EPOCHS:-72}"
 VARIANT="${VARIANT:-small}"
 ROBOT_SUBSET="${ROBOT_SUBSET:-0}"
+RUN_STAGE2_SIM="${RUN_STAGE2_SIM:-0}"
 TMUX_SESSION="${TMUX_SESSION:-rtdetr_train}"
 
 mkdir -p "$OUTPUT_DIR" "$DEPTH_ROOT"
@@ -77,13 +78,18 @@ python3 -u training/rtdetr_n6/train.py \\
     $EXTRA_TRAIN_ARGS \\
     $RESUME_ARG
 
-echo "=== [STEP 3/3] Exporting best.pt to FP32 + Static INT8 QDQ ONNX for STM32N6 ==="
+echo "=== [STEP 3/3] Exporting Stage-1 best.pt to FP32 + Static INT8 QDQ ONNX for STM32N6 ==="
 python3 -u training/rtdetr_n6/export_n6.py \\
     --config "$CONFIG" \\
     --checkpoint "$OUTPUT_DIR/best.pt" \\
     --calib-dir "$COCO_ROOT/val2017" \\
     --calib-samples 128 \\
     --out-dir "$OUTPUT_DIR/export_n6"
+
+if [ "$RUN_STAGE2_SIM" = "1" ]; then
+    echo "=== [STAGE 2] Launching Eye-in-Hand Robot Arm Digital Twin Fine-Tuning ==="
+    STAGE1_CKPT="$OUTPUT_DIR/best.pt" bash training/digital_twin/run_stage2_sim_finetune.sh
+fi
 
 echo "=== ALL STEPS COMPLETE! Artifacts in $OUTPUT_DIR ==="
 EOF

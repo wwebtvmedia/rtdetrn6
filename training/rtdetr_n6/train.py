@@ -273,7 +273,8 @@ def save_visual_grid(
 def main() -> None:
     ap = argparse.ArgumentParser(description="Train RT-DETR-N6-Depth on COCO 2017 + Metric Depth")
     ap.add_argument("--config", type=str, default="training/configs/rtdetr_n6_coco_depth.yaml")
-    ap.add_argument("--resume", type=str, default=None, help="Path to checkpoint to resume from")
+    ap.add_argument("--resume", type=str, default=None, help="Path to checkpoint to resume epoch & optimizer")
+    ap.add_argument("--init-weights", type=str, default=None, help="Initialize model weights from Stage-1 checkpoint (resets epoch/optimizer for fine-tuning)")
     ap.add_argument("--output-dir", type=str, default=None)
     ap.add_argument("--epochs", type=int, default=None)
     ap.add_argument("--batch-size", type=int, default=None)
@@ -432,6 +433,21 @@ def main() -> None:
     start_epoch = 0
     global_step = 0
     best_score = -1e9
+
+    if args.init_weights and os.path.isfile(args.init_weights):
+        ckpt = torch.load(args.init_weights, map_location=device, weights_only=False)
+        src_sd = ckpt.get("ema", ckpt.get("model", ckpt))
+        dst_sd = model.state_dict()
+        loaded = {}
+        skipped = []
+        for k, v in src_sd.items():
+            if k in dst_sd and dst_sd[k].shape == v.shape:
+                loaded[k] = v
+            else:
+                skipped.append(k)
+        model.load_state_dict(loaded, strict=False)
+        ema.ema.load_state_dict(model.state_dict())
+        print(f"[INIT-WEIGHTS] Loaded {len(loaded)}/{len(dst_sd)} tensors from {args.init_weights} (skipped={len(skipped)})")
 
     if args.resume and os.path.isfile(args.resume):
         ckpt = torch.load(args.resume, map_location=device, weights_only=False)

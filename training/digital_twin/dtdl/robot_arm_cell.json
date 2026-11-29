@@ -1,0 +1,75 @@
+{
+  "@context": "dtmi:dtdl:context;3",
+  "@id": "dtmi:rtdetrn6:RobotArmVisionCell;1",
+  "@type": "Interface",
+  "displayName": "STM32N6 Eye-in-Hand Robot Arm Digital Twin Cell",
+  "description": "Microsoft Azure Digital Twins (DTDL v3) model for a 7-DOF tabletop robotic arm equipped with a wrist-mounted eye-in-hand camera running RT-DETR-N6-Depth.",
+  "contents": [
+    {
+      "@type": "Property",
+      "name": "operational_status",
+      "schema": "string",
+      "writable": true
+    },
+    {
+      "@type": "Property",
+      "name": "model_version",
+      "schema": "string",
+      "writable": true
+    },
+    {
+      "@type": "Property",
+      "name": "camera_mount",
+      "schema": "string",
+      "description": "eye_in_hand (wrist-mounted) or eye_to_hand (fixed)"
+    },
+    {
+      "@type": "Telemetry",
+      "name": "joint_angles_rad",
+      "schema": {
+        "@type": "Object",
+        "fields": [
+          { "name": "q1", "schema": "double" },
+          { "name": "q2", "schema": "double" },
+          { "name": "q3", "schema": "double" },
+          { "name": "q4", "schema": "double" },
+          { "name": "q5", "schema": "double" },
+          { "name": "q6", "schema": "double" },
+          { "name": "q7", "schema": "double" }
+        ]
+      }
+    },
+    {
+      "@type": "Telemetry",
+      "name": "end_effector_pose",
+      "schema": {
+        "@type": "Object",
+        "fields": [
+          { "name": "x_m", "schema": "double" },
+          { "name": "y_m", "schema": "double" },
+          { "name": "z_m", "schema": "double" },
+          { "name": "yaw_deg", "schema": "double" },
+          { "name": "gripper_m", "schema": "double" }
+        ]
+      }
+    },
+    {
+      "@type": "Telemetry",
+      "name": "detected_grasp_target",
+      "schema": {
+        "@type": "Object",
+        "fields": [
+          { "name": "class_name", "schema": "string" },
+          { "name": "score", "schema": "double" },
+          { "name": "x_base_m", "schema": "double" },
+          { "name": "y_base_m", "schema": "double" },
+          { "name": "z_base_m", "schema": "double" },
+          { "name": "depth_m", "schema": "double" },
+          { "name": "depth_sigma_m", "schema": "double" },
+          { "name": "grasp_angle_deg", "schema": "double" },
+          { "name": "grip_width_m", "schema": "double" }
+        ]
+      }
+    }
+  ]
+}

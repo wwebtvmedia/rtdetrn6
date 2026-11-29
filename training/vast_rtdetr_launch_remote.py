@@ -90,6 +90,7 @@ def cmd_train(args) -> None:
         f"BATCH_SIZE={args.batch_size}",
         f"DEPTH_TEACHER={args.depth_teacher}",
         f"ROBOT_SUBSET={'1' if args.robot_subset else '0'}",
+        f"RUN_STAGE2_SIM={'1' if args.stage2_sim else '0'}",
         f"OUTPUT_DIR={args.remote_out}",
     ]
     remote = f"cd {args.remote_dir} && {' '.join(env_parts)} bash training/vast_rtdetr_train.sh"
@@ -146,6 +147,7 @@ def main() -> None:
     p_train.add_argument("--batch-size", type=int, default=64)
     p_train.add_argument("--depth-teacher", default="small", choices=["small", "base", "large"])
     p_train.add_argument("--robot-subset", action="store_true", help="Filter COCO to 20 tabletop graspable classes")
+    p_train.add_argument("--stage2-sim", action="store_true", help="Automatically run Stage-2 Eye-in-Hand Robot Arm Digital Twin fine-tuning after Stage-1 COCO")
 
     sub.add_parser("status", help="Inspect remote GPU, tmux sessions, and latest training logs")
 

@@ -1,0 +1,6 @@
+# 7-DOF Robot Arm Physics & Eye-in-Hand RGB-D Rendering
+pybullet>=3.2.6
+
+# Microsoft Azure Digital Twins (DTDL v3) Cloud Telemetry SDK
+azure-digitaltwins-core>=1.2.0
+azure-identity>=1.16.0
