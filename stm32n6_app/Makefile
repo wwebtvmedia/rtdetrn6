@@ -115,6 +115,11 @@ C_SRCS += $(STM32CUBE_DIR)/Drivers/BSP/Components/aps256xx/aps256xx.c
 ifeq ($(APP_MODE),rtdetr)
 # RT-DETR-N6 + Camera (IMX335/DCMIPP/ISP) + Shape Mask + Metric Depth build
 DEFS     += -DAPP_RTDETR_CAMERA
+ENABLE_CONVEYOR ?= 0
+ifeq ($(ENABLE_CONVEYOR),1)
+DEFS     += -DRTDETR_ENABLE_CONVEYOR
+C_SRCS   += App/conveyor_tracker.c
+endif
 INCLUDES += -IApp/fonts
 INCLUDES += -I$(RTDETR_STAI_DIR)
 INCLUDES += -I$(STM32CUBE_DIR)/Drivers/BSP/Components/imx335

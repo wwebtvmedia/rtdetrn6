@@ -173,6 +173,19 @@ MUJOCO_GL=egl python3 training/digital_twin/sim_robot_visual_servo.py \
     --episodes 20 --out-dir /workspace/runs/rtdetr_n6_digital_twin/sim_eval
 ```
 
+### `training/digital_twin/conveyor_interceptor.py` *(Optional Conveyor Belt Mode)*
+Optional moving conveyor belt tracker and dynamic fly-picking intercept planner: combines a belt-constrained 3D Kalman filter (100% vision OR hardware belt encoder), pipeline latency compensation, 8-iteration trapezoidal fixed-point intercept solver ($t^*, \mathbf{p}^*$), and synchronized velocity grasping (`v_ee == v_belt`) inside MuJoCo.
+```bash
+# Vision-only Kalman conveyor tracking (0.14 m/s belt)
+python3 training/digital_twin/conveyor_interceptor.py \
+    --config training/configs/rtdetr_n6_coco_depth.yaml \
+    --model build/rtdetr_n6_export/rtdetr_n6_depth_int8.onnx \
+    --belt-speed 0.14 --episodes 5 --out-dir build/conveyor_eval
+
+# Hardware belt encoder assisted mode
+python3 training/digital_twin/conveyor_interceptor.py --belt-speed 0.20 --encoder
+```
+
 ### `training/digital_twin/run_stage2_sim_finetune.sh`
 End-to-end Stage 2 pipeline script: generates MuJoCo dataset -> fine-tunes from Stage 1 `best.pt` (`--init-weights`) -> exports FP32 & Static INT8 QDQ ONNX -> runs 20-episode closed-loop MuJoCo visual servoing evaluation.
 ```bash
@@ -292,9 +305,10 @@ Unified one-command deployment script combining **Download** (`--from vast | hf 
 > **Hardware Note**: `stm32n6_app/STM32N6570_APP.ld` and `app_rtdetr_camera.c` include a `512 B` dead-page skip at `0x70138400–0x701384FF`, and all flashers use the 224 KB chunked NOR write workaround for STM32CubeProgrammer.
 
 ### Core RT-DETR STM32N6 Scripts
-- `scripts/build_rtdetr_n6.sh`: Compiles `stm32n6_app/` with `APP_MODE=rtdetr` (`arm-none-eabi-gcc`, IMX335 + DCMIPP + STM32 ISP Library + Neural-ART runtime) and signs `build/rtdetr_n6_cam_trusted.bin`.
+- `scripts/build_rtdetr_n6.sh`: Compiles `stm32n6_app/` with `APP_MODE=rtdetr` (`arm-none-eabi-gcc`, IMX335 + DCMIPP + STM32 ISP Library + Neural-ART runtime) and signs `build/rtdetr_n6_cam_trusted.bin`. Set `ENABLE_CONVEYOR=1` to include the optional zero-malloc Cortex-M55 conveyor Kalman tracker & intercept planner (`stm32n6_app/App/conveyor_tracker.{h,c}`).
   ```bash
-  ./scripts/build_rtdetr_n6.sh
+  ./scripts/build_rtdetr_n6.sh                   # Standard tabletop mode
+  ENABLE_CONVEYOR=1 ./scripts/build_rtdetr_n6.sh # Optional conveyor belt intercept mode
   ```
 - `scripts/stm32n6_config.sh`: Central toolchain paths (`STEDGEAI`, `STM32CubeProgrammer`, `STM32_SigningTool_CLI`, `STM32CubeN6`, external loader `MX66UW1G45G_STM32N6570-DK.stldr`, flash addresses & chunk size). Sourced by other scripts.
 - `scripts/stm32n6_sign.sh`: Wraps `STM32_SigningTool_CLI` (header v2.1 / v2.3 auto-detection).

@@ -29,6 +29,11 @@
 #include "app_rtdetr_camera.h"
 #include "main.h"
 #include "robot_calib.h"
+#ifdef RTDETR_ENABLE_CONVEYOR
+#include "conveyor_tracker.h"
+static ConveyorTracker_t s_conveyor;
+static const float s_arm_ee_home_m[3] = { 0.30f, 0.00f, 0.38f };
+#endif
 #include "fonts.h"
 #include "stai_rtdetr_n6.h"
 #include "stm32n6570_discovery.h"
@@ -454,6 +459,10 @@ void App_RTDETR_Camera_Init(void)
         stai_rtdetr_n6_get_outputs(s_net, s_out_ptrs, &n_out);
         s_npu_ok = 1U;
         uart_log("[RTDETR] Neural-ART NPU model ready (1 in, 6 outs: box+shape+depth).\r\n");
+#ifdef RTDETR_ENABLE_CONVEYOR
+        conveyor_tracker_init(&s_conveyor, NULL);
+        uart_log("[RTDETR] Optional Conveyor Belt Kalman Tracker & Intercept Planner ENABLED.\r\n");
+#endif
     } else {
         uart_log("[RTDETR][ERR] stai_rtdetr_n6_init failed!\r\n");
     }
@@ -541,5 +550,31 @@ void App_RTDETR_Camera_Run(void)
                  d->x_base_m, d->y_base_m, d->z_base_m, d->grasp_angle_deg, d->grip_width_m);
         uart_log(buf);
     }
+#ifdef RTDETR_ENABLE_CONVEYOR
+    {
+        ConveyorObs_t cobs[RTDETR_MAX_DETS];
+        for (int i = 0; i < n_dets; i++) {
+            cobs[i].class_id        = dets[i].class_id;
+            cobs[i].score           = dets[i].score;
+            cobs[i].xyz_base_m[0]   = dets[i].x_base_m;
+            cobs[i].xyz_base_m[1]   = dets[i].y_base_m;
+            cobs[i].xyz_base_m[2]   = dets[i].z_base_m;
+            cobs[i].grasp_angle_deg = dets[i].grasp_angle_deg;
+            cobs[i].grip_width_m    = dets[i].grip_width_m;
+        }
+        conveyor_tracker_update(&s_conveyor, cobs, n_dets, (float)t0 * 1e-3f);
+        ConveyorPlan_t plan;
+        if (conveyor_tracker_plan_intercept(&s_conveyor, s_arm_ee_home_m, (float)HAL_GetTick() * 1e-3f, &plan)) {
+            snprintf(buf, sizeof(buf),
+                     "],\"intercept\":{\"id\":%u,\"st\":%d,\"t\":%.3f,\"v\":%.3f,\"px\":%.3f,\"py\":%.3f,\"pz\":%.3f}}\r\n",
+                     (unsigned)plan.track_id, (int)plan.state, plan.t_intercept_s, plan.belt_speed_m_s,
+                     plan.p_intercept_m[0], plan.p_intercept_m[1], plan.p_intercept_m[2]);
+            uart_log(buf);
+        } else {
+            uart_log("]}\r\n");
+        }
+    }
+#else
     uart_log("]}\r\n");
+#endif
 }

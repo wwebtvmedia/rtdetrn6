@@ -13,12 +13,14 @@ source "$SCRIPT_DIR/stm32n6_config.sh"
 
 TOOLCHAIN_DIR="${TOOLCHAIN_DIR:-/home/pc/sby/demoicair/tools/arm-gnu-toolchain-15.2.rel1-x86_64-arm-none-eabi}"
 RTDETR_STAI_DIR="${RTDETR_STAI_DIR:-$PROJECT_ROOT/st_ai_output_rtdetr_n6}"
+ENABLE_CONVEYOR="${ENABLE_CONVEYOR:-0}"
 
 [ -f "$RTDETR_STAI_DIR/rtdetr_n6.c" ] || echo_error "Missing $RTDETR_STAI_DIR/rtdetr_n6.c — run export_n6.py --compile-stedgeai --sync-firmware first."
 
-echo_info "Compiling STM32N6 RT-DETR + Camera + Depth firmware..."
+echo_info "Compiling STM32N6 RT-DETR + Camera + Depth firmware (ENABLE_CONVEYOR=$ENABLE_CONVEYOR)..."
 make -C "$APP_DIR" \
     APP_MODE=rtdetr \
+    ENABLE_CONVEYOR="$ENABLE_CONVEYOR" \
     STM32CUBE_DIR="$STM32CUBE_DIR" \
     TOOLCHAIN_DIR="$TOOLCHAIN_DIR" \
     RTDETR_STAI_DIR="$RTDETR_STAI_DIR" \
