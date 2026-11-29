@@ -1,4 +1,7 @@
-# 7-DOF Robot Arm Physics & Eye-in-Hand RGB-D Rendering
+# MuJoCo 6-DOF Robot Arm Physics & Native Eye-in-Hand RGB-D Rendering (Preferred)
+mujoco>=3.1.0
+
+# Optional PyBullet fallback backend
 pybullet>=3.2.6
 
 # Microsoft Azure Digital Twins (DTDL v3) Cloud Telemetry SDK

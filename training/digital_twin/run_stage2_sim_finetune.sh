@@ -25,15 +25,17 @@ BATCH_SIZE="${BATCH_SIZE:-64}"
 
 cd "$REPO_ROOT"
 
-echo "=== [1/5] Installing Digital Twin dependencies (pybullet + Azure Digital Twins SDK) ==="
-pip install -q -r training/digital_twin/requirements_digital_twin.txt || pip install -q pybullet
+echo "=== [1/5] Installing Digital Twin dependencies (MuJoCo + Azure Digital Twins SDK) ==="
+apt-get install -y -qq libegl1 libosmesa6-dev libglfw3 2>/dev/null || true
+pip install -q -r training/digital_twin/requirements_digital_twin.txt || pip install -q mujoco
+export MUJOCO_GL="${MUJOCO_GL:-egl}"
 
-echo "=== [2/5] Generating Eye-in-Hand 7-DOF Robot Arm RGB-D dataset ($NUM_TRAIN train / $NUM_VAL val) ==="
+echo "=== [2/5] Generating Eye-in-Hand MuJoCo 6-DOF Robot Arm RGB-D dataset ($NUM_TRAIN train / $NUM_VAL val) ==="
 python3 -u training/digital_twin/generate_sim_dataset.py \
     --out "$SIM_DATA" \
     --num-train "$NUM_TRAIN" \
     --num-val "$NUM_VAL" \
-    --backend auto
+    --backend "${SIM_BACKEND:-mujoco}"
 
 echo "=== [3/5] Stage-2 Fine-Tuning RT-DETR-N6-Depth from Stage-1 COCO checkpoint ==="
 INIT_ARG=""
@@ -59,10 +61,11 @@ python3 -u training/rtdetr_n6/export_n6.py \
     --calib-samples 128 \
     --out-dir "$OUT_DIR/export_n6"
 
-echo "=== [5/5] Closed-Loop Eye-in-Hand Visual Servoing Evaluation (Quantized INT8 ONNX) ==="
+echo "=== [5/5] Closed-Loop Eye-in-Hand MuJoCo Visual Servoing Evaluation (Quantized INT8 ONNX) ==="
 python3 -u training/digital_twin/sim_robot_visual_servo.py \
     --config training/configs/rtdetr_n6_digital_twin_finetune.yaml \
     --model "$OUT_DIR/export_n6/rtdetr_n6_depth_int8.onnx" \
+    --backend "${SIM_BACKEND:-mujoco}" \
     --episodes 20 \
     --out-dir "$OUT_DIR/sim_eval"
 

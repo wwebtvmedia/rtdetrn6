@@ -32,6 +32,7 @@ if str(_RTDETR_DIR) not in sys.path:
     sys.path.insert(0, str(_RTDETR_DIR))
 
 from dataset import ROBOT_ARM_SUBSET_NAMES  # noqa: E402
+from mujoco_arm_backend import HAS_MUJOCO, MuJoCoEyeInHandBackend  # noqa: E402
 from robot_geometry import CameraIntrinsics  # noqa: E402
 
 try:
@@ -151,9 +152,22 @@ class EyeInHandRobotArmEnv:
         self.T_ee_cam = np.eye(4, dtype=np.float64)
         self.T_ee_cam[:3, 3] = np.array([-0.04, 0.0, -0.05])
 
-        self.use_pybullet = (backend == "pybullet") or (backend == "auto" and HAS_PYBULLET)
+        # Backend selection priority for "auto": MuJoCo -> PyBullet -> Analytic 3D Pinhole
+        if backend == "mujoco" and not HAS_MUJOCO:
+            raise ImportError("MuJoCo requested but not installed. Run `pip install mujoco`.")
         if backend == "pybullet" and not HAS_PYBULLET:
             raise ImportError("PyBullet requested but not installed. Run `pip install pybullet`.")
+
+        if backend == "mujoco" or (backend == "auto" and HAS_MUJOCO):
+            self.backend_name = "mujoco"
+        elif backend == "pybullet" or (backend == "auto" and HAS_PYBULLET):
+            self.backend_name = "pybullet"
+        else:
+            self.backend_name = "analytic"
+
+        self.use_mujoco = self.backend_name == "mujoco"
+        self.use_pybullet = self.backend_name == "pybullet"
+        self.mj_backend: Optional[MuJoCoEyeInHandBackend] = None
 
         self.objects: Dict[int, SimObject] = {}
         self.joint_angles: List[float] = [0.0, -0.55, 0.0, -2.15, 0.0, 1.65, 0.785]
@@ -165,7 +179,9 @@ class EyeInHandRobotArmEnv:
         self.robot_id = None
         self.ee_link_idx = 11  # Panda grasp target link
 
-        if self.use_pybullet:
+        if self.use_mujoco:
+            self.mj_backend = MuJoCoEyeInHandBackend(img_w, img_h, fov_deg, near_m, far_m)
+        elif self.use_pybullet:
             self._init_pybullet(gui=gui)
 
     def _init_pybullet(self, gui: bool) -> None:
@@ -199,6 +215,8 @@ class EyeInHandRobotArmEnv:
         p.resetJointState(self.robot_id, 10, half, physicsClientId=self.client_id)
 
     def close(self) -> None:
+        if self.use_mujoco and self.mj_backend is not None:
+            self.mj_backend.close()
         if self.use_pybullet and self.client_id is not None:
             p.disconnect(self.client_id)
             self.client_id = None
@@ -273,7 +291,10 @@ class EyeInHandRobotArmEnv:
                 color_rgb=col_t,
             )
 
-        if self.use_pybullet:
+        if self.use_mujoco and self.mj_backend is not None:
+            light_pos = tuple(float(v) for v in self.rng.uniform([0.1, -0.6, 1.2], [0.9, 0.6, 2.2]))
+            self.mj_backend.rebuild_scene(self.objects, self.table_color, light_pos=light_pos)
+        elif self.use_pybullet:
             for _ in range(30):
                 p.stepSimulation(physicsClientId=self.client_id)
             # Refresh settled positions
@@ -297,7 +318,11 @@ class EyeInHandRobotArmEnv:
         if gripper_m is not None:
             self.gripper_m = float(gripper_m)
 
-        if self.use_pybullet:
+        if self.use_mujoco and self.mj_backend is not None and self.mj_backend.model is not None:
+            self.joint_angles = self.mj_backend.solve_ik_and_move(
+                self.ee_pos, yaw_rad=yaw_rad, pitch_rad=pitch_rad, gripper_m=self.gripper_m
+            )
+        elif self.use_pybullet:
             # Top-down gripper orientation (roll=pi, pitch=pitch_rad, yaw=yaw_rad)
             orn = p.getQuaternionFromEuler([math.pi, pitch_rad, yaw_rad])
             q_sol = p.calculateInverseKinematics(
@@ -322,6 +347,8 @@ class EyeInHandRobotArmEnv:
 
     def get_wrist_camera_pose(self, target_hint: Optional[np.ndarray] = None) -> np.ndarray:
         """Return exact 4x4 T_base_cam of the wrist-mounted eye-in-hand camera."""
+        if self.use_mujoco and self.mj_backend is not None and self.mj_backend.model is not None:
+            return self.mj_backend.get_wrist_T_base_cam()
         if self.use_pybullet:
             st = p.getLinkState(self.robot_id, self.ee_link_idx, computeForwardKinematics=True, physicsClientId=self.client_id)
             ee_pos = np.array(st[4], dtype=np.float64)
@@ -339,12 +366,17 @@ class EyeInHandRobotArmEnv:
 
     def capture_wrist_camera(self, target_hint: Optional[np.ndarray] = None, domain_rand: bool = True) -> WristCameraFrame:
         """Render RGB, exact metric depth (m), and exact instance masks from the wrist camera."""
-        T_base_cam = self.get_wrist_camera_pose(target_hint=target_hint)
-
-        if self.use_pybullet:
-            rgb, depth_m, seg_ids = self._render_pybullet(T_base_cam, domain_rand=domain_rand)
+        if self.use_mujoco and self.mj_backend is not None and self.mj_backend.model is not None:
+            rgb, depth_m, seg_ids, T_base_cam = self.mj_backend.render_wrist_rgbd()
+            if domain_rand:
+                noise = self.rng.normal(0.0, 3.0, size=rgb.shape)
+                rgb = np.clip(rgb.astype(np.float32) + noise, 0, 255).astype(np.uint8)
         else:
-            rgb, depth_m, seg_ids = self._render_analytic(T_base_cam, domain_rand=domain_rand)
+            T_base_cam = self.get_wrist_camera_pose(target_hint=target_hint)
+            if self.use_pybullet:
+                rgb, depth_m, seg_ids = self._render_pybullet(T_base_cam, domain_rand=domain_rand)
+            else:
+                rgb, depth_m, seg_ids = self._render_analytic(T_base_cam, domain_rand=domain_rand)
 
         return WristCameraFrame(
             rgb=rgb,
@@ -523,7 +555,9 @@ class EyeInHandRobotArmEnv:
             self.move_ee_to((px, py, pz + 0.18), yaw_rad=yaw, gripper_m=0.02)
             self.move_ee_to(drop_xyz_base, yaw_rad=0.0, gripper_m=0.08)
             best_obj.pos_base = np.array(drop_xyz_base, dtype=np.float64)
-            if self.use_pybullet:
+            if self.use_mujoco and self.mj_backend is not None:
+                self.mj_backend.teleport_object(best_obj.obj_id, drop_xyz_base)
+            elif self.use_pybullet:
                 p.resetBasePositionAndOrientation(best_obj.obj_id, drop_xyz_base, [0, 0, 0, 1], physicsClientId=self.client_id)
 
         return success, best_obj, best_err * 100.0

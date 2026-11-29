@@ -5,7 +5,7 @@
 1. **Stage 1 — Real-World Visual Pretraining (COCO 2017 + Depth Anything V2)**
    * Learns rich natural textures, lighting invariance, 20 graspable object categories, instance shape masks, and metric depth priors on Vast.ai.
 2. **Stage 2 — Eye-in-Hand Robot Arm Digital Twin Fine-Tuning (`training/digital_twin/`)**
-   * Simulates a **7-DOF Franka Emika Panda robot arm** (`pybullet` + zero-dependency pure-NumPy 3D pinhole fallback) with an **RGB-D camera mounted directly on the robot wrist (`eye-in-hand`)**.
+   * Uses **MuJoCo (`mujoco_arm_backend.py`)** as the primary physics + native offscreen EGL/OSMesa RGB-D renderer (with PyBullet & pure-NumPy 3D fallbacks) simulating a **6-DOF articulated robot arm + parallel-jaw gripper** with a physical `<camera name="wrist_cam">` mounted directly on the robot wrist (`eye-in-hand`).
    * Generates **exact ground-truth metric depth (0.08–2.50 m)** + **exact pixel shape masks** + **live forward kinematics `T_base_cam(q)`** from real wrist approach trajectories (high overview -> mid approach -> close pre-grasp).
    * Streams **Microsoft Azure Digital Twins (DTDL v3)** telemetry (`dtdl/robot_arm_cell.json`) via `azure_dt_bridge.py` (supports live `AZURE_DT_URL` cloud sync, optional Microsoft AirSim/Project AirSim RPC camera adapter, and automatic offline JSONL logging).
 

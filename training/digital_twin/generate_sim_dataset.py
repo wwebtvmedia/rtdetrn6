@@ -179,7 +179,7 @@ def generate_split(
             {
                 "info": {
                     "description": "STM32N6 Eye-in-Hand Robot Arm Digital Twin RGB-D Dataset",
-                    "backend": "pybullet" if env.use_pybullet else "analytic",
+                    "backend": env.backend_name,
                 },
                 "images": images_meta,
                 "annotations": annotations_meta,
@@ -197,12 +197,12 @@ def main() -> None:
     ap.add_argument("--num-val", type=int, default=300)
     ap.add_argument("--img-w", type=int, default=320)
     ap.add_argument("--img-h", type=int, default=240)
-    ap.add_argument("--backend", choices=["auto", "pybullet", "analytic"], default="auto")
+    ap.add_argument("--backend", choices=["auto", "mujoco", "pybullet", "analytic"], default="auto")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
     env = EyeInHandRobotArmEnv(img_w=args.img_w, img_h=args.img_h, backend=args.backend, gui=False, seed=args.seed)
-    print(f"[INFO] Eye-in-Hand Robot Arm Simulator backend: {'pybullet (Franka Panda 7-DOF)' if env.use_pybullet else 'analytic (3D Pinhole)'}")
+    print(f"[INFO] Eye-in-Hand Robot Arm Simulator backend: {env.backend_name}")
     try:
         out_root = Path(args.out)
         generate_split(env, out_root, "train2017", args.num_train, seed_offset=0)

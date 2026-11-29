@@ -53,8 +53,8 @@ def main() -> None:
     ap.add_argument("--model", type=str, required=True, help="Path to .pt, FP32 .onnx, or INT8 .onnx model")
     ap.add_argument("--episodes", type=int, default=5)
     ap.add_argument("--score-thresh", type=float, default=0.25)
-    ap.add_argument("--backend", choices=["auto", "pybullet", "analytic"], default="auto")
-    ap.add_argument("--gui", action="store_true", help="Open PyBullet 3D GUI window")
+    ap.add_argument("--backend", choices=["auto", "mujoco", "pybullet", "analytic"], default="auto")
+    ap.add_argument("--gui", action="store_true", help="Open 3D GUI window")
     ap.add_argument("--out-dir", type=str, default="remote_runs/sim_visual_servo")
     ap.add_argument("--twin-id", type=str, default="STM32N6_RobotArm_01")
     args = ap.parse_args()
@@ -78,7 +78,7 @@ def main() -> None:
         model_version=Path(args.model).name,
     )
 
-    print(f"[SIM] Backend={'pybullet (Franka Panda)' if env.use_pybullet else 'analytic (3D Pinhole)'} | Model={Path(args.model).name}")
+    print(f"[SIM] Backend={env.backend_name} | Model={Path(args.model).name}")
 
     successes = 0
     errors_cm: List[float] = []
