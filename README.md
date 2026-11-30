@@ -39,6 +39,83 @@ rtdetrn6/
 
 ---
 
+## Installation & Prerequisites
+
+### 1. Clone & Python Environment (Training, ONNX Export & PC Inference)
+
+Requires **Python 3.10+** (verified on Python 3.13) and a POSIX shell (`bash`).
+
+```bash
+git clone https://github.com/wwebtvmedia/rtdetrn6.git
+cd rtdetrn6
+
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+pip install -r training/requirements_rtdetr.txt
+```
+
+Optional dependencies for **Stage 2 MuJoCo eye-in-hand simulation**, **Azure Digital Twins**, and **STM32N6 UART monitoring**:
+
+```bash
+# MuJoCo 6-DOF robot arm simulator + Azure Digital Twins SDK
+pip install -r training/digital_twin/requirements_digital_twin.txt
+
+# Optional: serial monitor & external OOD benchmark dataset loader
+pip install pyserial datasets
+```
+
+For headless GPU rendering in MuJoCo, install EGL system libraries and export `MUJOCO_GL=egl`:
+```bash
+sudo apt-get update && sudo apt-get install -y libegl1-mesa-dev libgl1-mesa-glx libgles2-mesa-dev
+export MUJOCO_GL=egl
+```
+
+### 2. STM32N6570-DK Toolchain & SDK (Optional — Embedded NPU Deployment)
+
+To compile, sign, and flash the bare-metal camera + NPU firmware onto the **STM32N6570-DK** board:
+
+| Component | Default Path in Scripts | Purpose |
+|---|---|---|
+| **STM32CubeIDE / CubeProgrammer** | `/opt/st/stm32cubeide_2.1.1/.../tools/bin` | `STM32_Programmer_CLI`, `STM32_SigningTool_CLI`, and `MX66UW1G45G_STM32N6570-DK.stldr` |
+| **ST Edge AI Core 4.0** | `/home/pc/opt/ST/STEdgeAI/4.0` | `stedgeai` compiler & Neural-ART runtime (`Middlewares/ST/AI`) |
+| **STM32CubeN6 Firmware Package** | `/home/pc/sby/STM32CubeN6` | STM32N6 HAL, BSP (`STM32N6570-DK`), IMX335 driver & ISP library |
+| **ARM GNU Toolchain** | `/home/pc/sby/demoicair/tools/arm-gnu-toolchain-15.2.rel1-x86_64-arm-none-eabi` | `arm-none-eabi-gcc` cross-compiler (`Cortex-M55`) |
+
+If your local install locations differ, update `scripts/stm32n6_config.sh` and `stm32n6_app/Makefile` (or override `TOOLCHAIN_DIR`, `STM32CUBE_DIR`, and `STEDGEAI` in your environment).
+
+**Hardware setup (STM32N6570-DK):**
+1. Connect the **ST-LINK V3** USB-C port (`CN6`) to your PC (provides SWD + `/dev/ttyACM0` UART @ `115200` baud).
+2. Verify the board is detected before flashing:
+   ```bash
+   ./scripts/n6_board_state.sh
+   ```
+3. Flash FSBL (`0x70000000`), signed RT-DETR firmware (`0x70100000`), and Neural-ART NPU weights (`0x71000000`):
+   ```bash
+   # Option A: Full download -> export -> compile -> flash pipeline
+   ./scripts/download_test_compile_n6.sh --from local --flash
+
+   # Option B: Flash already-built RT-DETR artifacts over SWD (HOTPLUG chunked)
+   ./scripts/flash_block_hotplug.sh firmware/Template_XIP_FSBL_trusted.bin 0x70000000
+   ./scripts/flash_block_hotplug.sh st_ai_output_rtdetr_n6/rtdetr_n6_atonbuf.xSPI2.raw 0x71000000
+   ./scripts/flash_block_hotplug.sh build/rtdetr_n6_cam_trusted.bin 0x70100000
+
+   # Verify flash headers and inspect UART telemetry
+   ./scripts/n6_check_flash.sh
+   ```
+4. For XIP boot from NOR flash, ensure `BOOT1 = 0` (`SW1` Pin 2 `OFF`) and press **NRST** (or reset over SWD). If SWD mass-erase (`-e all`) is needed, switch `BOOT1 = 1` (`SW1` Pin 2 `ON`) first, then switch back to `BOOT1 = 0` to run.
+
+### 3. Android App Prerequisites (Optional — Mobile Camera Deployment)
+
+Requires **JDK 17+**, **Android SDK** (`ANDROID_HOME`, default `/home/pc/Android/Sdk`), and `adb` (`platform-tools`) with USB debugging enabled on the target phone:
+
+```bash
+export ANDROID_HOME=/home/pc/Android/Sdk
+./scripts/build_android_apk.sh --install
+```
+
+---
+
 ## Quick Start
 
 ```bash
