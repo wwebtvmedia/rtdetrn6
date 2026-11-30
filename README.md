@@ -283,12 +283,15 @@ python3 training/rtdetr_n6/eval_external_bench.py \
     --out-dir test_bench_unseen --score-thresh 0.22
 ```
 
-### `scripts/download_test_compile_n6.sh`
-Unified one-command deployment script combining **Download** (`--from vast | hf | local`) -> **FP32 & INT8 ONNX Export** -> **PC ONNX Inference Test** -> **ST Edge AI 4.0 Compile** -> **Signed STM32N6 Firmware Build** -> optional **Android APK Build** (`--android`) -> optional **STM32N6570-DK Flash** (`--flash`).
+### `scripts/download_test_compile_n6.sh` & `scripts/test_compile_all.sh`
+Unified one-command deployment scripts:
+- `scripts/download_test_compile_n6.sh`: **Download** (`--from vast | hf | local`) -> **FP32 & INT8 ONNX Export** -> **PC ONNX Inference Test** -> **ST Edge AI 4.0 Compile** -> **Signed STM32N6 Firmware Build** -> optional **Android APK Build** (`--android`) -> optional **STM32N6570-DK Flash** (`--flash`).
+- `scripts/test_compile_all.sh`: Runs the full local verification suite (**NYU Depth V2 + COCO OOD benchmark**, **STM32N6 vs Python parity**, **closed-loop conveyor intercept**, **PC ONNX inference test**) and compiles both **STM32N6 firmware** and the **Android APK**.
 ```bash
 ./scripts/download_test_compile_n6.sh --from vast
 ./scripts/download_test_compile_n6.sh --from hf --live --android
 ./scripts/download_test_compile_n6.sh --from local --flash
+./scripts/test_compile_all.sh
 ```
 
 ---

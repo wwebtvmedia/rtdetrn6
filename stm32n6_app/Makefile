@@ -287,6 +287,7 @@ STAI_LIB  = $(STAI_RT)/Lib/GCC/ARMCortexM55/NetworkRuntime1200_CM55_GCC.a
 # ── Compiler flags ─────────────────────────────────────────────────────────
 CFLAGS  = $(MCU) $(DEFS) $(INCLUDES) -mcmse
 CFLAGS += -O2 -Wall -ffunction-sections -fdata-sections -std=c11
+CFLAGS += -MMD -MP
 CFLAGS += -DLL_ATON_PLATFORM=9 -DLL_ATON_OSAL=1 -DLL_ATON_SW_FALLBACK=1
 CFLAGS += -D"__HAL_RCC_PWR_CLK_ENABLE()=LL_AHB4_GRP1_EnableClock(LL_AHB4_GRP1_PERIPH_PWR)"
 CFLAGS += -fstack-usage
@@ -316,6 +317,20 @@ vpath %.s $(sort $(dir $(ASM_SRCS)))
 all: $(BUILD_DIR)/$(PROJECT).bin $(BUILD_DIR)/$(PROJECT).hex
 	@echo "Build complete."
 	$(SIZE) $(BUILD_DIR)/$(PROJECT).elf
+
+BUILD_CFG := $(APP_MODE)_$(ENABLE_CONVEYOR)_$(REPRO_TEST)_$(TRACE_STAGES)_$(NPU_WFE)_$(CAPTURE_HOLD)_$(MID_HOLD)
+CFG_STAMP := $(BUILD_DIR)/.build_cfg
+ifneq ($(strip $(shell cat $(CFG_STAMP) 2>/dev/null)),$(BUILD_CFG))
+.PHONY: FORCE_CFG_REBUILD
+$(CFG_STAMP): FORCE_CFG_REBUILD | $(BUILD_DIR)
+	@echo "$(BUILD_CFG)" > $@
+else
+$(CFG_STAMP): | $(BUILD_DIR)
+	@test -f $@ || echo "$(BUILD_CFG)" > $@
+endif
+
+$(OBJS): $(CFG_STAMP)
+-include $(wildcard $(BUILD_DIR)/*.d)
 
 $(BUILD_DIR)/%.o: %.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@

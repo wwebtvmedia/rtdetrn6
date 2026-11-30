@@ -3,17 +3,17 @@
 #define ROBOT_CALIB_H
 
 #define RTDETR_IMG_SIZE   256
-#define RTDETR_MAX_DEPTH  10.000000f
-#define RTDETR_MIN_DEPTH  0.100000f
-#define CAM_FX_NET        240.000000f
-#define CAM_FY_NET        320.000000f
+#define RTDETR_MAX_DEPTH  2.500000f
+#define RTDETR_MIN_DEPTH  0.080000f
+#define CAM_FX_NET        172.960000f
+#define CAM_FY_NET        230.613333f
 #define CAM_CX_NET        128.000000f
 #define CAM_CY_NET        128.000000f
 
 static const float T_BASE_CAM[4][4] = {
+    { +0.000000f, +1.000000f, +0.000000f, +0.460000f },
     { +1.000000f, +0.000000f, +0.000000f, +0.000000f },
-    { +0.000000f, -0.707100f, +0.707100f, -0.450000f },
-    { +0.000000f, -0.707100f, -0.707100f, +0.650000f },
+    { +0.000000f, +0.000000f, -1.000000f, +0.620000f },
     { +0.000000f, +0.000000f, +0.000000f, +1.000000f },
 };
 

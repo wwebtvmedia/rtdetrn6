@@ -104,7 +104,7 @@ Compiled with **ST Edge AI 4.0** using 100% 4D static INT8 QDQ operators (**0 pu
 
 ## Repository Layout
 
-- `stage1_coco/` — Stage 1 PyTorch checkpoint (`best.pt`), `metrics.jsonl`, `resolved_config.yaml`, `samples/`, and `export_n6/` (`rtdetr_n6_depth_fp32.onnx`, `rtdetr_n6_depth_int8_qdq.onnx`, `robot_calib.h`)
+- `stage1_coco/` — Stage 1 PyTorch checkpoint (`best.pt`), `metrics.jsonl`, `resolved_config.yaml`, `samples/`, and `export_n6/` (`rtdetr_n6_depth_fp32.onnx`, `rtdetr_n6_depth_int8.onnx`, `robot_calib.h`)
 - `stage2_mujoco/` — Stage 2 MuJoCo eye-in-hand fine-tuned checkpoint, INT8 QDQ ONNX, and closed-loop visual servoing evaluation (`sim_eval/`)
 - `CONVERGENCE_REPORT.md` — Final autonomous training & convergence report
 {"- `stm32n6_artifacts/` — Ready-to-flash STM32N6570-DK Neural-ART NPU weights (`rtdetr_n6_atonbuf.xSPI2.raw`) and signed camera firmware (`rtdetr_n6_cam_trusted.bin`)" if has_n6_bin else ""}
@@ -115,9 +115,9 @@ Compiled with **ST Edge AI 4.0** using 100% 4D static INT8 QDQ operators (**0 pu
 git clone https://github.com/wwebtvmedia/rtdetrn6.git
 cd rtdetrn6
 python3 training/rtdetr_n6/test_camera_pc.py \\
-    --onnx stage2_mujoco/export_n6/rtdetr_n6_depth_int8_qdq.onnx \\
+    --model stage2_mujoco/export_n6/rtdetr_n6_depth_int8.onnx \\
     --config training/configs/rtdetr_n6_digital_twin_finetune.yaml \\
-    --camera 0
+    --source 0
 ```
 """
 
@@ -175,6 +175,12 @@ def stage_files(local_root: Path, staging_dir: Path, include_n6_artifacts: bool)
             if c.is_file():
                 copy_if(c, n6_out / c.name)
                 has_n6_bin = True
+
+        copy_if(REPO_ROOT / "build" / "rtdetr_n6_depth_android.apk", staging_dir / "android_artifacts" / "rtdetr_n6_depth_android.apk")
+        copy_if(REPO_ROOT / "test_bench_unseen" / "benchmark_results.json", staging_dir / "benchmarks" / "external_benchmark_results.json")
+        copy_if(REPO_ROOT / "test_bench_unseen" / "nyu_kinect_verification.png", staging_dir / "benchmarks" / "nyu_kinect_verification.png")
+        copy_if(REPO_ROOT / "test_bench_unseen" / "coco_heldout_verification.png", staging_dir / "benchmarks" / "coco_heldout_verification.png")
+        copy_if(REPO_ROOT / "build" / "n6_vs_python" / "n6_vs_python_summary.json", staging_dir / "benchmarks" / "n6_vs_python_summary.json")
 
     if not has_any:
         raise RuntimeError(f"No training artifacts found under {local_root}")
