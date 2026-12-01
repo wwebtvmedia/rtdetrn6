@@ -473,15 +473,26 @@ void App_RTDETR_Camera_Init(void)
     iwdg_kick();
 
     uart_log("[RTDETR] Initializing IMX335 + DCMIPP + ISP Camera...\r\n");
-    if (BSP_CAMERA_Init(0, CAMERA_R2592x1944, CAMERA_PF_RAW_RGGB10) == BSP_ERROR_NONE) {
-        if (BSP_CAMERA_Start(0, (uint8_t *)s_cam_fb, CAMERA_MODE_CONTINUOUS) == BSP_ERROR_NONE) {
+    /* BSP_CAMERA_HwReset() drives PC8 (NRST_CAM) without enabling GPIOC clock */
+    __HAL_RCC_GPIOC_CLK_ENABLE();
+    __HAL_RCC_GPIOD_CLK_ENABLE();
+    int32_t cam_rc = BSP_CAMERA_Init(0, CAMERA_R2592x1944, CAMERA_PF_RAW_RGGB10);
+    if (cam_rc == BSP_ERROR_NONE) {
+        int32_t start_rc = BSP_CAMERA_Start(0, (uint8_t *)s_cam_fb, CAMERA_MODE_CONTINUOUS);
+        if (start_rc == BSP_ERROR_NONE) {
             s_cam_ok = 1U;
             uart_log("[RTDETR] Camera streaming 800x480 RGB565 -> PSRAM OK.\r\n");
         } else {
-            uart_log("[RTDETR][WARN] BSP_CAMERA_Start failed.\r\n");
+            char cbuf[80];
+            snprintf(cbuf, sizeof(cbuf), "[RTDETR][WARN] BSP_CAMERA_Start failed (rc=%ld).\r\n", (long)start_rc);
+            uart_log(cbuf);
         }
     } else {
-        uart_log("[RTDETR][WARN] BSP_CAMERA_Init failed (is MB1854 IMX335 module connected?).\r\n");
+        char cbuf[96];
+        snprintf(cbuf, sizeof(cbuf),
+                 "[RTDETR][WARN] BSP_CAMERA_Init failed (rc=%ld; is MB1854 IMX335 module connected?).\r\n",
+                 (long)cam_rc);
+        uart_log(cbuf);
     }
     iwdg_kick();
 
@@ -513,10 +524,8 @@ void App_RTDETR_Camera_Run(void)
         }
     }
 
-    /* Copy camera frame to LCD staging framebuffer */
-    memcpy(s_lcd_fb, s_cam_fb, sizeof(s_lcd_fb));
-
     if (!s_npu_ok) {
+        memcpy(s_lcd_fb, s_cam_fb, sizeof(s_lcd_fb));
         SCB_CleanDCache_by_Addr((uint32_t *)s_lcd_fb, sizeof(s_lcd_fb));
         BSP_LCD_Reload(0, BSP_LCD_RELOAD_VERTICAL_BLANKING);
         HAL_Delay(50);
@@ -562,7 +571,8 @@ void App_RTDETR_Camera_Run(void)
     rtdetr_det3d_t dets[RTDETR_MAX_DETS];
     int n_dets = decode_rtdetr_outputs(dets, RTDETR_MAX_DETS, 0.35f);
 
-    /* 5. Overlay detections + grasp axis + depth map inset onto 800x480 LCD */
+    /* 5. Stage camera frame & overlay detections + grasp axis + depth map inset onto 800x480 LCD */
+    memcpy(s_lcd_fb, s_cam_fb, sizeof(s_lcd_fb));
     for (int i = 0; i < n_dets; i++) {
         const rtdetr_det3d_t *d = &dets[i];
         int x1 = (int)((d->cx_n - 0.5f * d->w_n) * RTDETR_DISP_W);
