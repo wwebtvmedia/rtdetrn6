@@ -35,6 +35,8 @@ static ConveyorTracker_t s_conveyor;
 static const float s_arm_ee_home_m[3] = { 0.30f, 0.00f, 0.38f };
 #endif
 #include "fonts.h"
+#include "stai.h"
+#include "stai_ext.h"
 #include "stai_rtdetr_n6.h"
 #include "stm32n6570_discovery.h"
 #include "stm32n6570_discovery_camera.h"
@@ -89,10 +91,25 @@ static const int32_t k_o6_zp[]     = STAI_RTDETR_N6_OUT_6_OFFSETS;
 static uint8_t s_obj_mask[64 * 64];
 static float   s_depth_samples[256];
 
-/* ── Camera Interrupt Handlers ───────────────────────────────────────────── */
+/* ── System Tick & Camera Interrupt Handlers ─────────────────────────────── */
+void SysTick_Handler(void)
+{
+    HAL_IncTick();
+}
+
 void DCMIPP_IRQHandler(void)
 {
     BSP_CAMERA_IRQHandler(0);
+}
+
+void CSI_IRQHandler(void)
+{
+    HAL_DCMIPP_CSI_IRQHandler(&hcamera_dcmipp);
+}
+
+static inline void iwdg_kick(void)
+{
+    IWDG->KR = 0x0000AAAAu;
 }
 
 void BSP_CAMERA_FrameEventCallback(uint32_t Instance)
@@ -420,6 +437,19 @@ static void draw_depth_inset_on_lcd(void)
 
 void App_RTDETR_Camera_Init(void)
 {
+    iwdg_kick();
+    if (stai_runtime_init() != STAI_SUCCESS) {
+        uart_log("[RTDETR][ERR] stai_runtime_init failed!\r\n");
+    }
+    HAL_NVIC_SetPriority(NPU0_IRQn, 6, 0);
+    HAL_NVIC_EnableIRQ(NPU0_IRQn);
+
+    /* Keep display and camera clocks active during any WFE sleep */
+    __HAL_RCC_LTDC_CLK_SLEEP_ENABLE();
+    __HAL_RCC_DMA2D_CLK_SLEEP_ENABLE();
+    __HAL_RCC_DCMIPP_CLK_SLEEP_ENABLE();
+    __HAL_RCC_CSI_CLK_SLEEP_ENABLE();
+
     uart_log("[RTDETR] Initializing PSRAM (XSPI1)...\r\n");
     if (BSP_XSPI_RAM_Init(0) == BSP_ERROR_NONE) {
         BSP_XSPI_RAM_EnableMemoryMappedMode(0);
@@ -429,6 +459,7 @@ void App_RTDETR_Camera_Init(void)
     }
 
     memset(s_cam_fb, 0, sizeof(s_cam_fb));
+    SCB_CleanDCache_by_Addr((uint32_t *)s_cam_fb, sizeof(s_cam_fb));
     memset(s_lcd_fb, 0, sizeof(s_lcd_fb));
     SCB_CleanDCache_by_Addr((uint32_t *)s_lcd_fb, sizeof(s_lcd_fb));
 
@@ -437,7 +468,9 @@ void App_RTDETR_Camera_Init(void)
     BSP_LCD_SetActiveLayer(0, 0);
     BSP_LCD_SetLayerAddress(0, 0, (uint32_t)s_lcd_fb);
     BSP_LCD_Reload(0, BSP_LCD_RELOAD_IMMEDIATE);
+    HAL_GPIO_WritePin(GPIOE, GPIO_PIN_1, GPIO_PIN_SET);
     BSP_LCD_DisplayOn(0);
+    iwdg_kick();
 
     uart_log("[RTDETR] Initializing IMX335 + DCMIPP + ISP Camera...\r\n");
     if (BSP_CAMERA_Init(0, CAMERA_R2592x1944, CAMERA_PF_RAW_RGGB10) == BSP_ERROR_NONE) {
@@ -450,6 +483,7 @@ void App_RTDETR_Camera_Init(void)
     } else {
         uart_log("[RTDETR][WARN] BSP_CAMERA_Init failed (is MB1854 IMX335 module connected?).\r\n");
     }
+    iwdg_kick();
 
     uart_log("[RTDETR] Initializing Neural-ART NPU model (rtdetr_n6)...\r\n");
     if (stai_rtdetr_n6_init(s_net) == STAI_SUCCESS) {
@@ -495,12 +529,25 @@ void App_RTDETR_Camera_Run(void)
     preprocess_cam_to_npu_s8(s_cam_fb, (int8_t *)s_in_ptrs[0]);
     SCB_CleanDCache_by_Addr((uint32_t *)s_in_ptrs[0], STAI_RTDETR_N6_IN_1_SIZE_BYTES);
 
-    /* 2. Execute Neural-ART NPU inference */
-    stai_return_code rc = stai_rtdetr_n6_run(s_net, STAI_MODE_SYNC);
+    /* 2. Execute Neural-ART NPU inference via ASYNC epoch-stepping */
+    iwdg_kick();
+    stai_ext_rtdetr_n6_new_inference(s_net);
+    stai_return_code rc = stai_rtdetr_n6_run(s_net, STAI_MODE_ASYNC);
+    if (rc == STAI_RUNNING_WFE || rc == STAI_RUNNING_NO_WFE) {
+        stai_return_code st = stai_ext_rtdetr_n6_get_nn_run_status(s_net);
+        while (st == STAI_RUNNING_WFE || st == STAI_RUNNING_NO_WFE) {
+            iwdg_kick();
+            stai_ext_rtdetr_n6_run_continue(s_net);
+            st = stai_ext_rtdetr_n6_get_nn_run_status(s_net);
+        }
+        rc = (st == STAI_DONE || st == STAI_SUCCESS) ? STAI_SUCCESS : st;
+    }
     uint32_t dt_ms = HAL_GetTick() - t0;
 
     if (rc != STAI_SUCCESS) {
-        uart_log("[RTDETR][ERR] stai_rtdetr_n6_run failed!\r\n");
+        char ebuf[64];
+        snprintf(ebuf, sizeof(ebuf), "[RTDETR][ERR] stai_rtdetr_n6_run failed rc=%d!\r\n", (int)rc);
+        uart_log(ebuf);
         HAL_Delay(100);
         return;
     }
