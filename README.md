@@ -384,6 +384,46 @@ Unified one-command deployment scripts:
 
 > **Hardware Note**: `stm32n6_app/STM32N6570_APP.ld` and `app_rtdetr_camera.c` include a `512 B` dead-page skip at `0x70138400–0x701384FF`, and all flashers use the 224 KB chunked NOR write workaround for STM32CubeProgrammer.
 
+### Unified HOWTO: Compile, Deploy & Debug (`scripts/rtdetr_n6_dev.sh`)
+
+`scripts/rtdetr_n6_dev.sh` wraps compilation, chunked `mode=UR` flashing, flash verification, and UART/SWD debugging in one command.
+
+#### Parameters & Environment Variables
+| Parameter / Env Var | Default | Values / Description |
+|---|---|---|
+| `compile` | — | Compiles `stm32n6_app/` (`APP_MODE=rtdetr`) and signs `build/rtdetr_n6_cam_trusted.bin`. |
+| `deploy [--all]` | app only | Flashes `build/rtdetr_n6_cam_trusted.bin` @ `0x70100000` in 192 KB verified chunks (`mode=UR`, auto speed fallback `4000/2000/1000/500` kHz) and runs `n6_check_flash.sh`. Pass `--all` to also flash FSBL (`0x70000000`) and NPU weights (`0x71000000`). **Requires `BOOT1 = 1` (`SW1` Pin 2 `ON`) + NRST.** |
+| `debug uart [secs]` | `10` s | Pulses hardware reset and captures `/dev/ttyACM0` @ `115200` baud to `/tmp/n6_fault.log`. **Requires `BOOT1 = 0` (`SW1` Pin 2 `OFF`).** |
+| `debug regs` | — | Hot-plugs SWD (`mode=HOTPLUG`, no reset), prints `PC`/`LR`/`SP`/`XPSR`, symbolises `PC`/`LR` via `stm32n6_app/build/rtdetr_n6_cam.elf`, and decodes SCB fault registers. |
+| `debug reset` | — | Pulses hardware reset (`mode=Normal reset=HWrst`) so the board runs the flashed app. |
+| `all [--all]` | — | Interactive flow: `compile` → prompt for `BOOT1 = 1` + NRST → `deploy` → prompt for `BOOT1 = 0` + NRST → `debug uart 10`. |
+| `BOARD_REV` | `CR4` | `CR4` (`EDK32N6570$CR4`, routes camera I2C to `I2C2` `PD14`/`PD4` via `BSP_CAMERA_USE_I2C2=1`) or `CR5` (production `I2C1` `PH9`/`PC1`). |
+| `ENABLE_CONVEYOR` | `0` | `0` (standard tabletop mode) or `1` (enables conveyor Kalman tracker & intercept planner). |
+| `RTDETR_STAI_DIR` | `st_ai_output_rtdetr_n6` | Path to generated ST Edge AI `rtdetr_n6` C/weights output. |
+| `TOOLCHAIN_DIR` | `/home/pc/sby/demoicair/tools/arm-gnu-toolchain-15.2.rel1-x86_64-arm-none-eabi` | Path to `arm-none-eabi` toolchain. |
+
+#### Step-by-Step Workflow & Checks
+```bash
+# 1. Check board connection (ST-LINK USB, /dev/ttyACM0, SWD target)
+./scripts/n6_board_state.sh
+
+# 2. Compile & sign (use BOARD_REV=CR5 for production CR5 boards)
+./scripts/rtdetr_n6_dev.sh compile
+BOARD_REV=CR5 ENABLE_CONVEYOR=1 ./scripts/rtdetr_n6_dev.sh compile
+
+# 3. Deploy to flash: set BOOT1 = 1 (SW1 Pin 2 ON), press black NRST, then run:
+./scripts/rtdetr_n6_dev.sh deploy         # App only (@ 0x70100000)
+./scripts/rtdetr_n6_dev.sh deploy --all   # Full flash: FSBL + NPU Weights + App
+
+# 4. Verify flash headers (FSBL, App magic STM2, Reset vector, Weights)
+./scripts/n6_check_flash.sh
+
+# 5. Run & debug: set BOOT1 = 0 (SW1 Pin 2 OFF), press black NRST, then run:
+./scripts/rtdetr_n6_dev.sh debug uart 10  # Capture boot + JSON detections over UART
+./scripts/rtdetr_n6_dev.sh debug regs     # Live SWD core registers + fault decode
+./scripts/rtdetr_n6_dev.sh debug reset    # Pulse hardware reset
+```
+
 ### Core RT-DETR STM32N6 Scripts
 - `scripts/build_rtdetr_n6.sh`: Compiles `stm32n6_app/` with `APP_MODE=rtdetr` (`arm-none-eabi-gcc`, IMX335 + DCMIPP + STM32 ISP Library + Neural-ART runtime) and signs `build/rtdetr_n6_cam_trusted.bin`. Set `ENABLE_CONVEYOR=1` to include the optional zero-malloc Cortex-M55 conveyor Kalman tracker & intercept planner (`stm32n6_app/App/conveyor_tracker.{h,c}`).
   ```bash
