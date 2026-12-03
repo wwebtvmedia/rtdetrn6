@@ -123,6 +123,14 @@ static const int32_t k_o6_zp[]     = STAI_RTDETR_N6_OUT_6_OFFSETS;
 static uint8_t s_obj_mask[64 * 64];
 static float   s_depth_samples[256];
 
+/* Precomputed LUTs to eliminate per-pixel float math in preprocess & depth inset */
+static int8_t   s_r_lut[32];
+static int8_t   s_g_lut[64];
+static int8_t   s_b_lut[32];
+static uint16_t s_sx_lut[RTDETR_NET_SIZE];
+static uint16_t s_depth_lut[256];
+extern DMA2D_HandleTypeDef hlcd_dma2d;
+
 /* ── System Tick & Camera Interrupt Handlers ─────────────────────────────── */
 void SysTick_Handler(void)
 {
@@ -226,11 +234,50 @@ static void lcd_draw_line(int x0, int y0, int x1, int y1, uint16_t col)
     }
 }
 
-/* Downsample 800x480 RGB565 camera frame -> NCHW INT8 [1, 3, 256, 256] NPU input */
-static void preprocess_cam_to_npu_s8(const uint16_t *rgb565, int8_t *dst_nchw)
+static void init_perf_luts(void)
 {
     const float inv_scale = 1.0f / k_in_scale[0];
     const int32_t zp = k_in_zp[0];
+    for (int i = 0; i < 32; i++) {
+        int q = clamp_i((int)lrintf(((float)i * (1.0f / 31.0f)) * inv_scale) + zp, -128, 127);
+        s_r_lut[i] = (int8_t)q;
+        s_b_lut[i] = (int8_t)q;
+    }
+    for (int i = 0; i < 64; i++) {
+        int q = clamp_i((int)lrintf(((float)i * (1.0f / 63.0f)) * inv_scale) + zp, -128, 127);
+        s_g_lut[i] = (int8_t)q;
+    }
+    for (int x = 0; x < RTDETR_NET_SIZE; x++) {
+        s_sx_lut[x] = (uint16_t)((x * RTDETR_CAM_W) / RTDETR_NET_SIZE);
+    }
+    for (int i = 0; i < 256; i++) {
+        float dn = dequant_s8((int8_t)(i - 128), k_o4_scale[0], k_o4_zp[0]);
+        s_depth_lut[i] = depth_to_rgb565(dn);
+    }
+}
+
+static void dma2d_copy_fb(const uint16_t *src, uint16_t *dst)
+{
+    hlcd_dma2d.Init.Mode         = DMA2D_M2M;
+    hlcd_dma2d.Init.ColorMode    = DMA2D_OUTPUT_RGB565;
+    hlcd_dma2d.Init.OutputOffset = 0;
+    hlcd_dma2d.LayerCfg[1].InputOffset    = 0;
+    hlcd_dma2d.LayerCfg[1].InputColorMode = DMA2D_INPUT_RGB565;
+    hlcd_dma2d.LayerCfg[1].AlphaMode      = DMA2D_NO_MODIF_ALPHA;
+    hlcd_dma2d.LayerCfg[1].InputAlpha     = 0xFF;
+    if (HAL_DMA2D_Init(&hlcd_dma2d) == HAL_OK &&
+        HAL_DMA2D_ConfigLayer(&hlcd_dma2d, 1) == HAL_OK &&
+        HAL_DMA2D_Start(&hlcd_dma2d, (uint32_t)src, (uint32_t)dst, RTDETR_DISP_W, RTDETR_DISP_H) == HAL_OK &&
+        HAL_DMA2D_PollForTransfer(&hlcd_dma2d, 50) == HAL_OK) {
+        SCB_InvalidateDCache_by_Addr((uint32_t *)dst, RTDETR_DISP_W * RTDETR_DISP_H * sizeof(uint16_t));
+        return;
+    }
+    memcpy(dst, src, RTDETR_DISP_W * RTDETR_DISP_H * sizeof(uint16_t));
+}
+
+/* Downsample 800x480 RGB565 camera frame -> NCHW INT8 [1, 3, 256, 256] NPU input */
+static void preprocess_cam_to_npu_s8(const uint16_t *rgb565, int8_t *dst_nchw)
+{
     const int plane = RTDETR_NET_SIZE * RTDETR_NET_SIZE;
 
     int8_t *dst_r = dst_nchw;
@@ -242,19 +289,10 @@ static void preprocess_cam_to_npu_s8(const uint16_t *rgb565, int8_t *dst_nchw)
         const uint16_t *src_row = rgb565 + sy * RTDETR_CAM_W;
         int row_off = y * RTDETR_NET_SIZE;
         for (int x = 0; x < RTDETR_NET_SIZE; x++) {
-            int sx = (x * RTDETR_CAM_W) / RTDETR_NET_SIZE;
-            uint16_t p = src_row[sx];
-            float r = (float)((p >> 11) & 0x1F) * (1.0f / 31.0f);
-            float g = (float)((p >> 5)  & 0x3F) * (1.0f / 63.0f);
-            float b = (float)(p & 0x1F)         * (1.0f / 31.0f);
-
-            int qr = clamp_i((int)lrintf(r * inv_scale) + zp, -128, 127);
-            int qg = clamp_i((int)lrintf(g * inv_scale) + zp, -128, 127);
-            int qb = clamp_i((int)lrintf(b * inv_scale) + zp, -128, 127);
-
-            dst_r[row_off + x] = (int8_t)qr;
-            dst_g[row_off + x] = (int8_t)qg;
-            dst_b[row_off + x] = (int8_t)qb;
+            uint16_t p = src_row[s_sx_lut[x]];
+            dst_r[row_off + x] = s_r_lut[(p >> 11) & 0x1FU];
+            dst_g[row_off + x] = s_g_lut[(p >> 5)  & 0x3FU];
+            dst_b[row_off + x] = s_b_lut[p & 0x1FU];
         }
     }
 }
@@ -318,24 +356,27 @@ static int decode_rtdetr_outputs(rtdetr_det3d_t *dets, int max_dets, float score
         int y1 = clamp_i((int)((cy - 0.5f * bh) * dh), 0, dh - 1);
         int y2 = clamp_i((int)ceilf((cy + 0.5f * bh) * dh), y1 + 1, dh);
 
-        float coeffs[32];
+        float coeffs_s[32];
+        float mask_bias = 0.0f;
         int np_clamped = (n_p < 32) ? n_p : 32;
         for (int p = 0; p < np_clamped; p++) {
-            coeffs[p] = dequant_s8(mcoef_s8[p * n_q + q], k_o5_scale[0], k_o5_zp[0]);
+            float cs = dequant_s8(mcoef_s8[p * n_q + q], k_o5_scale[0], k_o5_zp[0]) * k_o6_scale[0];
+            coeffs_s[p] = cs;
+            mask_bias -= cs * (float)k_o6_zp[0];
         }
 
         memset(s_obj_mask, 0, sizeof(s_obj_mask));
         float sum_x = 0.0f, sum_y = 0.0f;
         int m_cnt = 0;
         int d_cnt = 0;
+        const int hw = dh * dw;
 
         for (int y = y1; y < y2; y++) {
             for (int x = x1; x < x2; x++) {
                 int idx = y * dw + x;
-                float logit = 0.0f;
+                float logit = mask_bias;
                 for (int p = 0; p < np_clamped; p++) {
-                    float pv = dequant_s8(mprot_s8[p * dh * dw + idx], k_o6_scale[0], k_o6_zp[0]);
-                    logit += coeffs[p] * pv;
+                    logit += coeffs_s[p] * (float)mprot_s8[p * hw + idx];
                 }
                 if (logit >= 0.0f) { /* sigmoid(logit) >= 0.5 */
                     s_obj_mask[idx] = 1U;
@@ -454,8 +495,7 @@ static void draw_depth_inset_on_lcd(void)
 
     for (int y = 0; y < dh; y++) {
         for (int x = 0; x < dw; x++) {
-            float dn = dequant_s8(dmap_s8[y * dw + x], k_o4_scale[0], k_o4_zp[0]);
-            uint16_t c = depth_to_rgb565(dn);
+            uint16_t c = s_depth_lut[(uint8_t)((int32_t)dmap_s8[y * dw + x] + 128)];
             int px = x0 + x * 2;
             int py = y0 + y * 2;
             s_lcd_fb[(py)     * RTDETR_DISP_W + px]     = c;
@@ -470,6 +510,7 @@ static void draw_depth_inset_on_lcd(void)
 void App_RTDETR_Camera_Init(void)
 {
     iwdg_kick();
+    init_perf_luts();
     if (stai_runtime_init() != STAI_SUCCESS) {
         uart_log("[RTDETR][ERR] stai_runtime_init failed!\r\n");
     }
@@ -640,8 +681,8 @@ void App_RTDETR_Camera_Run(void)
     rtdetr_det3d_t dets[RTDETR_MAX_DETS];
     int n_dets = decode_rtdetr_outputs(dets, RTDETR_MAX_DETS, 0.35f);
 
-    /* 5. Stage camera frame & overlay detections + grasp axis + depth map inset onto 800x480 LCD */
-    memcpy(s_lcd_fb, s_cam_fb, sizeof(s_lcd_fb));
+    /* 5. Stage camera frame via DMA2D & overlay detections + grasp axis + depth map inset */
+    dma2d_copy_fb(s_cam_fb, s_lcd_fb);
     for (int i = 0; i < n_dets; i++) {
         const rtdetr_det3d_t *d = &dets[i];
         int x1 = (int)((d->cx_n - 0.5f * d->w_n) * RTDETR_DISP_W);
