@@ -39,6 +39,7 @@ static const float s_arm_ee_home_m[3] = { 0.30f, 0.00f, 0.38f };
 #include "stai_ext.h"
 #include "stai_rtdetr_n6.h"
 #include "stm32n6570_discovery.h"
+#include "stm32n6570_discovery_bus.h"
 #include "stm32n6570_discovery_camera.h"
 #include "stm32n6570_discovery_lcd.h"
 #include "stm32n6570_discovery_xspi.h"
@@ -48,6 +49,37 @@ static const float s_arm_ee_home_m[3] = { 0.30f, 0.00f, 0.38f };
 #include <string.h>
 
 extern void uart_log(const char *s);
+
+#ifndef RTDETR_DISPLAY_ONLY
+#define RTDETR_DISPLAY_ONLY 0
+#endif
+
+#if defined(BSP_CAMERA_USE_I2C2) && BSP_CAMERA_USE_I2C2
+/* EDK32N6570$CR4 routes the camera connector I2C to I2C2 (PD14/PD4)
+ * rather than I2C1 (PH9/PC1, CR5). Redirect BSP_CAMERA's I2C1 calls. */
+int32_t __wrap_BSP_I2C1_Init(void) { return BSP_I2C2_Init(); }
+int32_t __wrap_BSP_I2C1_DeInit(void) { return BSP_I2C2_DeInit(); }
+int32_t __wrap_BSP_I2C1_ReadReg16(uint16_t DevAddr, uint16_t Reg, uint8_t *pData, uint16_t Length)
+{
+    return BSP_I2C2_ReadReg16(DevAddr, Reg, pData, Length);
+}
+int32_t __wrap_BSP_I2C1_WriteReg16(uint16_t DevAddr, uint16_t Reg, uint8_t *pData, uint16_t Length)
+{
+    return BSP_I2C2_WriteReg16(DevAddr, Reg, pData, Length);
+}
+#endif
+
+extern int32_t __real_IMX335_SetExposure(void *pObj, int32_t exposure);
+int32_t __wrap_IMX335_SetExposure(void *pObj, int32_t exposure)
+{
+    int32_t rc = __real_IMX335_SetExposure(pObj, exposure);
+    /* ISP_Algo_AEC_Init passes exposure_min=0; when VMAX reads 0 right after
+     * streaming start, shutter=0-0 fails the <9 check unless clamped >= 100 us. */
+    if (rc != 0 && exposure < 100) {
+        rc = __real_IMX335_SetExposure(pObj, 100);
+    }
+    return rc;
+}
 
 /* Keep STM32N6570_APP.ld NOR dead-page skip section active on this board */
 __attribute__((section(".dead_page_skip_data"), used))
@@ -473,7 +505,9 @@ void App_RTDETR_Camera_Init(void)
     iwdg_kick();
 
     uart_log("[RTDETR] Initializing IMX335 + DCMIPP + ISP Camera...\r\n");
-    /* BSP_CAMERA_HwReset() drives PC8 (NRST_CAM) without enabling GPIOC clock */
+    /* BSP_CAMERA_HwReset() drives PC8 (EN_CAM) without enabling GPIOC clock;
+     * I2C1_MspInit() calls HAL_PWREx_EnableVddIO4() which needs PWR clock. */
+    __HAL_RCC_PWR_CLK_ENABLE();
     __HAL_RCC_GPIOC_CLK_ENABLE();
     __HAL_RCC_GPIOD_CLK_ENABLE();
     int32_t cam_rc = BSP_CAMERA_Init(0, CAMERA_R2592x1944, CAMERA_PF_RAW_RGGB10);
@@ -488,14 +522,42 @@ void App_RTDETR_Camera_Init(void)
             uart_log(cbuf);
         }
     } else {
-        char cbuf[96];
+        char cbuf[160];
         snprintf(cbuf, sizeof(cbuf),
                  "[RTDETR][WARN] BSP_CAMERA_Init failed (rc=%ld; is MB1854 IMX335 module connected?).\r\n",
                  (long)cam_rc);
         uart_log(cbuf);
+        uint8_t cam_id = 0xFFU;
+        int32_t i2c_rc = BSP_I2C1_Init();
+        int32_t rd_rc = BSP_I2C1_ReadReg16(0x34U, 0x3912U, &cam_id, 1U);
+        snprintf(cbuf, sizeof(cbuf),
+                 "[RTDETR][DIAG] I2C1 init=%ld read16(0x34,0x3912)=%ld id=0x%02X i2c_err=0x%lX pclk1=%lu\r\n",
+                 (long)i2c_rc, (long)rd_rc, (unsigned)cam_id,
+                 (unsigned long)HAL_I2C_GetError(&hbus_i2c1),
+                 (unsigned long)HAL_RCC_GetPCLK1Freq());
+        uart_log(cbuf);
+        uart_log("[RTDETR][DIAG] I2C1 scan:");
+        for (uint16_t a = 0x08U; a <= 0x77U; a++) {
+            if (HAL_I2C_IsDeviceReady(&hbus_i2c1, (uint16_t)(a << 1U), 1U, 10U) == HAL_OK) {
+                snprintf(cbuf, sizeof(cbuf), " 0x%02X", (unsigned)a);
+                uart_log(cbuf);
+            }
+        }
+        uart_log("\r\n");
+        int32_t i2c2_rc = BSP_I2C2_Init();
+        snprintf(cbuf, sizeof(cbuf), "[RTDETR][DIAG] I2C2 init=%ld scan:", (long)i2c2_rc);
+        uart_log(cbuf);
+        for (uint16_t a = 0x08U; a <= 0x77U; a++) {
+            if (HAL_I2C_IsDeviceReady(&hbus_i2c2, (uint16_t)(a << 1U), 1U, 10U) == HAL_OK) {
+                snprintf(cbuf, sizeof(cbuf), " 0x%02X", (unsigned)a);
+                uart_log(cbuf);
+            }
+        }
+        uart_log("\r\n");
     }
     iwdg_kick();
 
+#if !RTDETR_DISPLAY_ONLY
     uart_log("[RTDETR] Initializing Neural-ART NPU model (rtdetr_n6)...\r\n");
     if (stai_rtdetr_n6_init(s_net) == STAI_SUCCESS) {
         stai_size n_in = STAI_RTDETR_N6_IN_NUM;
@@ -511,6 +573,9 @@ void App_RTDETR_Camera_Init(void)
     } else {
         uart_log("[RTDETR][ERR] stai_rtdetr_n6_init failed!\r\n");
     }
+#else
+    uart_log("[RTDETR] Display-only mode (NPU disabled by default).\r\n");
+#endif
 }
 
 void App_RTDETR_Camera_Run(void)
@@ -524,11 +589,12 @@ void App_RTDETR_Camera_Run(void)
         }
     }
 
-    if (!s_npu_ok) {
+    if (!s_npu_ok || RTDETR_DISPLAY_ONLY) {
+        iwdg_kick();
         memcpy(s_lcd_fb, s_cam_fb, sizeof(s_lcd_fb));
         SCB_CleanDCache_by_Addr((uint32_t *)s_lcd_fb, sizeof(s_lcd_fb));
         BSP_LCD_Reload(0, BSP_LCD_RELOAD_VERTICAL_BLANKING);
-        HAL_Delay(50);
+        HAL_Delay(16);
         return;
     }
 
@@ -546,6 +612,9 @@ void App_RTDETR_Camera_Run(void)
         stai_return_code st = stai_ext_rtdetr_n6_get_nn_run_status(s_net);
         while (st == STAI_RUNNING_WFE || st == STAI_RUNNING_NO_WFE) {
             iwdg_kick();
+            if (st == STAI_RUNNING_WFE) {
+                stai_ext_wfe();
+            }
             stai_ext_rtdetr_n6_run_continue(s_net);
             st = stai_ext_rtdetr_n6_get_nn_run_status(s_net);
         }

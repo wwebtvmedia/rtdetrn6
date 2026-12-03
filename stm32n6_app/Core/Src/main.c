@@ -41,6 +41,8 @@ int __io_putchar(int ch)
 void uart_log(const char *s)
 {
     while (*s) uart_log_char(*s++);
+    uint32_t tc_to = 200000;
+    while (!(USART1->ISR & USART_ISR_TC) && --tc_to);
 }
 
 void uart_log_hex(uint32_t v)

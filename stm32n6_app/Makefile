@@ -129,7 +129,14 @@ INCLUDES += -I$(ISP_EVISION_DIR)/Inc
 C_SRCS   += App/app_rtdetr_camera.c
 C_SRCS   += App/fonts/font16.c
 C_SRCS   += App/ll_sw_inorm_fix.c
-EXTRA_LDFLAGS += -Wl,--wrap=ll_sw_forward_instance_normalization
+EXTRA_LDFLAGS += -Wl,--wrap=ll_sw_forward_instance_normalization -Wl,--wrap=IMX335_SetExposure
+# EDK32N6570$CR4 routes camera I2C to I2C2 (PD14/PD4); CR5 uses I2C1 (PH9/PC1).
+BOARD_REV ?= CR4
+ifeq ($(BOARD_REV),CR4)
+DEFS          += -DBSP_CAMERA_USE_I2C2=1
+EXTRA_LDFLAGS += -Wl,--wrap=BSP_I2C1_Init -Wl,--wrap=BSP_I2C1_DeInit \
+                 -Wl,--wrap=BSP_I2C1_ReadReg16 -Wl,--wrap=BSP_I2C1_WriteReg16
+endif
 EXTRA_LIBS    += $(ISP_EVISION_DIR)/Lib/libn6-evision-st-ae_gcc.a $(ISP_EVISION_DIR)/Lib/libn6-evision-awb_gcc.a
 
 # ST Edge AI 4.0 generated RT-DETR-N6 Neural-ART NPU sources
