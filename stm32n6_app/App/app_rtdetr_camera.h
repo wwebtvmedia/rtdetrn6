@@ -5,8 +5,8 @@
 
 #define RTDETR_DISP_W       800
 #define RTDETR_DISP_H       480
-#define RTDETR_CAM_W        800
-#define RTDETR_CAM_H        480
+#define RTDETR_CAM_W        256
+#define RTDETR_CAM_H        256
 #define RTDETR_NET_SIZE     256
 #define RTDETR_MAX_DETS     8
 
