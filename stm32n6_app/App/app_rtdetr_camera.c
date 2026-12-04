@@ -54,6 +54,20 @@ extern void uart_log(const char *s);
 #define RTDETR_DISPLAY_ONLY 0
 #endif
 
+#ifndef RTDETR_NPU_DECIMATE
+#define RTDETR_NPU_DECIMATE 2U
+#endif
+
+#ifndef RTDETR_TRACE
+#define RTDETR_TRACE 0
+#endif
+
+#if RTDETR_TRACE
+#define TRACE_LOG(s) uart_log(s)
+#else
+#define TRACE_LOG(s) ((void)0)
+#endif
+
 #if defined(BSP_CAMERA_USE_I2C2) && BSP_CAMERA_USE_I2C2
 /* EDK32N6570$CR4 routes the camera connector I2C to I2C2 (PD14/PD4)
  * rather than I2C1 (PH9/PC1, CR5). Redirect BSP_CAMERA's I2C1 calls. */
@@ -87,10 +101,16 @@ const uint8_t sb_dead_page_skip[512] = {0};
 
 /* ── PSRAM Framebuffers (low 16 MB, 0x90000000..0x91000000) ──────────────── */
 __attribute__((section(".psram_bss"), aligned(32)))
-static uint16_t s_cam_fb[RTDETR_CAM_H * RTDETR_CAM_W];
+static uint16_t s_cam_fb[2][RTDETR_CAM_H * RTDETR_CAM_W];
+static volatile uint32_t s_cam_ready_idx = 0;
+static volatile uint32_t s_cam_write_idx = 0;
 
 __attribute__((section(".psram_bss"), aligned(32)))
-static uint16_t s_lcd_fb[RTDETR_DISP_H * RTDETR_DISP_W];
+static uint16_t s_lcd_fb[2][RTDETR_DISP_H * RTDETR_DISP_W];
+static uint32_t s_lcd_front = 0;
+static uint32_t s_lcd_draw  = 1;
+static volatile uint32_t s_lcd_swap_pending_addr = 0;
+extern LTDC_HandleTypeDef hlcd_ltdc;
 
 /* ── ST.AI Network Context & Baked NPU I/O Buffer Pointers ───────────────── */
 static uint8_t s_net_ctx[STAI_RTDETR_N6_CONTEXT_SIZE] __attribute__((aligned(32)));
@@ -99,9 +119,18 @@ static stai_ptr s_in_ptrs[STAI_RTDETR_N6_IN_NUM];
 static stai_ptr s_out_ptrs[STAI_RTDETR_N6_OUT_NUM];
 
 static volatile uint32_t s_cam_frame_ready = 0;
+static volatile uint32_t s_cam_err = 0;
 static uint32_t s_cam_ok = 0;
 static uint32_t s_npu_ok = 0;
 static uint32_t s_frame_counter = 0;
+static uint32_t s_cam_frame_seq = 0;
+static uint32_t s_last_npu_seq = 0;
+static uint32_t s_last_cam_tick = 0;
+static rtdetr_det3d_t s_last_dets[RTDETR_MAX_DETS];
+static int s_last_n_dets = 0;
+static uint8_t s_npu_enabled = 1U;
+static uint32_t s_btn_prev = 0;
+static uint32_t s_btn_last_tick = 0;
 
 /* Quantization scales & offsets auto-synced from ST Edge AI generated header */
 static const float   k_in_scale[]  = STAI_RTDETR_N6_IN_1_SCALES;
@@ -147,6 +176,27 @@ void CSI_IRQHandler(void)
     HAL_DCMIPP_CSI_IRQHandler(&hcamera_dcmipp);
 }
 
+void LTDC_UP_IRQHandler(void)
+{
+    LTDC_TypeDef *ltdc = LTDC_NS;
+    uint32_t isr = ltdc->ISR;
+    ltdc->ICR = isr; /* Clear all pending LTDC flags (LIF, RRIF, etc.) */
+    if (isr & LTDC_ISR_LIF) {
+        uint32_t pending = s_lcd_swap_pending_addr;
+        if (pending != 0U) {
+            LTDC_Layer1_NS->CFBAR = pending;
+            LTDC_Layer1_NS->RCR   = LTDC_LxRCR_IMR | LTDC_LxRCR_GRMSK;
+            s_lcd_swap_pending_addr = 0U;
+            s_lcd_front = s_lcd_draw;
+        }
+    }
+}
+
+void LTDC_LO_IRQHandler(void)
+{
+    LTDC_UP_IRQHandler();
+}
+
 static inline void iwdg_kick(void)
 {
     IWDG->KR = 0x0000AAAAu;
@@ -155,7 +205,76 @@ static inline void iwdg_kick(void)
 void BSP_CAMERA_FrameEventCallback(uint32_t Instance)
 {
     (void)Instance;
+    /* In SNAPSHOT mode, Pipe1 is now stopped; s_cam_write_idx holds the exact completed frame. */
+    s_cam_ready_idx = s_cam_write_idx;
     s_cam_frame_ready = 1U;
+}
+
+void BSP_CAMERA_PipeErrorCallback(uint32_t Instance)
+{
+    (void)Instance;
+    s_cam_err = 1U;
+    s_cam_frame_ready = 0U;
+}
+
+void BSP_CAMERA_ErrorCallback(uint32_t Instance)
+{
+    (void)Instance;
+    s_cam_err = 1U;
+    s_cam_frame_ready = 0U;
+}
+
+/* Override BSP __weak MX_DCMIPP_Init to decimate camera capture to 1/2 rate (~15 fps),
+ * halving XSPI1 PSRAM write bandwidth to prevent DCMIPP Pipe1 FIFO overruns. */
+HAL_StatusTypeDef MX_DCMIPP_Init(DCMIPP_HandleTypeDef *hdcmipp)
+{
+    DCMIPP_PipeConfTypeDef pPipeConf = {0};
+    DCMIPP_CSI_PIPE_ConfTypeDef pCSIPipeConf = {0};
+    DCMIPP_CSI_ConfTypeDef csiconf = {0};
+    DCMIPP_DownsizeTypeDef DonwsizeConf = {0};
+
+    if (HAL_DCMIPP_Init(hdcmipp) != HAL_OK) {
+        return HAL_ERROR;
+    }
+
+    csiconf.DataLaneMapping = DCMIPP_CSI_PHYSICAL_DATA_LANES;
+    csiconf.NumberOfLanes   = DCMIPP_CSI_TWO_DATA_LANES;
+    csiconf.PHYBitrate      = DCMIPP_CSI_PHY_BT_1600;
+    if (HAL_DCMIPP_CSI_SetConfig(hdcmipp, &csiconf) != HAL_OK) {
+        return HAL_ERROR;
+    }
+    if (HAL_DCMIPP_CSI_SetVCConfig(hdcmipp, DCMIPP_VIRTUAL_CHANNEL0, DCMIPP_CSI_DT_BPP10) != HAL_OK) {
+        return HAL_ERROR;
+    }
+
+    pCSIPipeConf.DataTypeMode = DCMIPP_DTMODE_DTIDA;
+    pCSIPipeConf.DataTypeIDA  = DCMIPP_DT_RAW10;
+    pCSIPipeConf.DataTypeIDB  = DCMIPP_DT_RAW10;
+    if (HAL_DCMIPP_CSI_PIPE_SetConfig(hdcmipp, DCMIPP_PIPE1, &pCSIPipeConf) != HAL_OK) {
+        return HAL_ERROR;
+    }
+
+    pPipeConf.FrameRate         = DCMIPP_FRAME_RATE_ALL;
+    pPipeConf.PixelPackerFormat = DCMIPP_PIXEL_PACKER_FORMAT_RGB565_1;
+    pPipeConf.PixelPipePitch    = 1600;
+    if (HAL_DCMIPP_PIPE_SetConfig(hdcmipp, DCMIPP_PIPE1, &pPipeConf) != HAL_OK) {
+        return HAL_ERROR;
+    }
+
+    DonwsizeConf.HRatio     = 25656;
+    DonwsizeConf.VRatio     = 33161;
+    DonwsizeConf.HSize      = 800;
+    DonwsizeConf.VSize      = 480;
+    DonwsizeConf.HDivFactor = 316;
+    DonwsizeConf.VDivFactor = 253;
+    if (HAL_DCMIPP_PIPE_SetDownsizeConfig(hdcmipp, DCMIPP_PIPE1, &DonwsizeConf) != HAL_OK) {
+        return HAL_ERROR;
+    }
+    if (HAL_DCMIPP_PIPE_EnableDownsize(hdcmipp, DCMIPP_PIPE1) != HAL_OK) {
+        return HAL_ERROR;
+    }
+
+    return HAL_OK;
 }
 
 /* ── Small helpers ───────────────────────────────────────────────────────── */
@@ -193,7 +312,7 @@ static uint16_t depth_to_rgb565(float d_norm)
 static void lcd_put_pixel(int x, int y, uint16_t col)
 {
     if ((unsigned)x < RTDETR_DISP_W && (unsigned)y < RTDETR_DISP_H) {
-        s_lcd_fb[y * RTDETR_DISP_W + x] = col;
+        s_lcd_fb[s_lcd_draw][y * RTDETR_DISP_W + x] = col;
     }
 }
 
@@ -498,10 +617,11 @@ static void draw_depth_inset_on_lcd(void)
             uint16_t c = s_depth_lut[(uint8_t)((int32_t)dmap_s8[y * dw + x] + 128)];
             int px = x0 + x * 2;
             int py = y0 + y * 2;
-            s_lcd_fb[(py)     * RTDETR_DISP_W + px]     = c;
-            s_lcd_fb[(py)     * RTDETR_DISP_W + px + 1] = c;
-            s_lcd_fb[(py + 1) * RTDETR_DISP_W + px]     = c;
-            s_lcd_fb[(py + 1) * RTDETR_DISP_W + px + 1] = c;
+            uint16_t *fb = s_lcd_fb[s_lcd_draw];
+            fb[(py)     * RTDETR_DISP_W + px]     = c;
+            fb[(py)     * RTDETR_DISP_W + px + 1] = c;
+            fb[(py + 1) * RTDETR_DISP_W + px]     = c;
+            fb[(py + 1) * RTDETR_DISP_W + px + 1] = c;
         }
     }
     lcd_draw_rect(x0 - 1, y0 - 1, x0 + dw * 2, y0 + dh * 2, 0xFFFF);
@@ -526,10 +646,13 @@ void App_RTDETR_Camera_Init(void)
     uart_log("[RTDETR] Initializing PSRAM (XSPI1)...\r\n");
     if (BSP_XSPI_RAM_Init(0) == BSP_ERROR_NONE) {
         BSP_XSPI_RAM_EnableMemoryMappedMode(0);
-        MODIFY_REG(XSPI1->CR, XSPI_CR_NOPREF, XSPI_CR_NOPREF);
+        CLEAR_BIT(XSPI1->CR, XSPI_CR_NOPREF);
     } else {
         uart_log("[RTDETR][ERR] PSRAM init failed!\r\n");
     }
+
+    BSP_PB_Init(BUTTON_USER1, BUTTON_MODE_GPIO);
+    s_btn_prev = BSP_PB_GetState(BUTTON_USER1);
 
     memset(s_cam_fb, 0, sizeof(s_cam_fb));
     SCB_CleanDCache_by_Addr((uint32_t *)s_cam_fb, sizeof(s_cam_fb));
@@ -539,8 +662,21 @@ void App_RTDETR_Camera_Init(void)
     uart_log("[RTDETR] Initializing 800x480 LCD...\r\n");
     BSP_LCD_Init(0, LCD_ORIENTATION_LANDSCAPE);
     BSP_LCD_SetActiveLayer(0, 0);
-    BSP_LCD_SetLayerAddress(0, 0, (uint32_t)s_lcd_fb);
+    BSP_LCD_SetLayerAddress(0, 0, (uint32_t)s_lcd_fb[0]);
     BSP_LCD_Reload(0, BSP_LCD_RELOAD_IMMEDIATE);
+    BSP_LCD_Reload(0, BSP_LCD_RELOAD_NONE);
+    s_lcd_front = 0;
+    s_lcd_draw  = 1;
+    s_lcd_swap_pending_addr = 0U;
+    /* Program LTDC Line Interrupt at the exact first line of VBLANK (AccumulatedActiveH + 1) */
+    uint32_t vblank_line = (LTDC_NS->AWCR & 0xFFFFU) + 1U;
+    LTDC_NS->LIPCR = vblank_line;
+    LTDC_NS->ICR   = 0x0FU;
+    LTDC_NS->IER   = LTDC_IER_LIE;
+    HAL_NVIC_SetPriority(LTDC_UP_IRQn, 5, 0);
+    HAL_NVIC_EnableIRQ(LTDC_UP_IRQn);
+    HAL_NVIC_SetPriority(LTDC_LO_IRQn, 5, 0);
+    HAL_NVIC_EnableIRQ(LTDC_LO_IRQn);
     HAL_GPIO_WritePin(GPIOE, GPIO_PIN_1, GPIO_PIN_SET);
     BSP_LCD_DisplayOn(0);
     iwdg_kick();
@@ -553,10 +689,13 @@ void App_RTDETR_Camera_Init(void)
     __HAL_RCC_GPIOD_CLK_ENABLE();
     int32_t cam_rc = BSP_CAMERA_Init(0, CAMERA_R2592x1944, CAMERA_PF_RAW_RGGB10);
     if (cam_rc == BSP_ERROR_NONE) {
-        int32_t start_rc = BSP_CAMERA_Start(0, (uint8_t *)s_cam_fb, CAMERA_MODE_CONTINUOUS);
+        s_cam_ready_idx = 0U;
+        s_cam_write_idx = 0U;
+        int32_t start_rc = BSP_CAMERA_Start(0, (uint8_t *)s_cam_fb[0], CAMERA_MODE_SNAPSHOT);
         if (start_rc == BSP_ERROR_NONE) {
             s_cam_ok = 1U;
-            uart_log("[RTDETR] Camera streaming 800x480 RGB565 -> PSRAM OK.\r\n");
+            s_last_cam_tick = HAL_GetTick();
+            uart_log("[RTDETR] Camera snapshot double-buffered 800x480 RGB565 -> PSRAM OK.\r\n");
         } else {
             char cbuf[80];
             snprintf(cbuf, sizeof(cbuf), "[RTDETR][WARN] BSP_CAMERA_Start failed (rc=%ld).\r\n", (long)start_rc);
@@ -619,33 +758,143 @@ void App_RTDETR_Camera_Init(void)
 #endif
 }
 
-void App_RTDETR_Camera_Run(void)
+static void render_lcd_with_overlay(const uint16_t *cam_buf, const rtdetr_det3d_t *dets, int n_dets)
 {
-    if (s_cam_ok) {
-        /* Run ST ISP auto-exposure / auto-white-balance background processing */
-        BSP_CAMERA_BackgroundProcess();
-        if (s_cam_frame_ready) {
-            s_cam_frame_ready = 0U;
-            SCB_InvalidateDCache_by_Addr((uint32_t *)s_cam_fb, sizeof(s_cam_fb));
-        }
+    /* Stick to s_lcd_front until the previous VBLANK ISR swap completes */
+    uint32_t t_wait = HAL_GetTick();
+    while (s_lcd_swap_pending_addr != 0U && ((HAL_GetTick() - t_wait) < 25U)) {
+        iwdg_kick();
     }
 
-    if (!s_npu_ok || RTDETR_DISPLAY_ONLY) {
-        iwdg_kick();
-        memcpy(s_lcd_fb, s_cam_fb, sizeof(s_lcd_fb));
-        SCB_CleanDCache_by_Addr((uint32_t *)s_lcd_fb, sizeof(s_lcd_fb));
-        BSP_LCD_Reload(0, BSP_LCD_RELOAD_VERTICAL_BLANKING);
-        HAL_Delay(16);
+    uint32_t draw_idx = s_lcd_front ^ 1U;
+    s_lcd_draw = draw_idx;
+    uint16_t *dst = s_lcd_fb[draw_idx];
+
+    dma2d_copy_fb(cam_buf, dst);
+    for (int i = 0; i < n_dets; i++) {
+        const rtdetr_det3d_t *d = &dets[i];
+        int x1 = (int)((d->cx_n - 0.5f * d->w_n) * RTDETR_DISP_W);
+        int y1 = (int)((d->cy_n - 0.5f * d->h_n) * RTDETR_DISP_H);
+        int x2 = (int)((d->cx_n + 0.5f * d->w_n) * RTDETR_DISP_W);
+        int y2 = (int)((d->cy_n + 0.5f * d->h_n) * RTDETR_DISP_H);
+        lcd_draw_rect(x1, y1, x2, y2, 0x07E0); /* Green box */
+
+        /* Draw red principal grasp axis through exact shape centroid */
+        int sx = (int)(d->centroid_x * RTDETR_DISP_W);
+        int sy = (int)(d->centroid_y * RTDETR_DISP_H);
+        float ang = d->grasp_angle_deg * (3.14159265f / 180.0f);
+        int dx = (int)(cosf(ang) * 28.0f);
+        int dy = (int)(sinf(ang) * 28.0f);
+        lcd_draw_line(sx - dx, sy - dy, sx + dx, sy + dy, 0xF800); /* Red grasp axis */
+    }
+    if (s_npu_ok && s_npu_enabled && !RTDETR_DISPLAY_ONLY) {
+        draw_depth_inset_on_lcd();
+    }
+    SCB_CleanDCache_by_Addr((uint32_t *)dst, sizeof(s_lcd_fb[0]));
+    __DMB();
+    /* Hand off ready back buffer to LTDC VBLANK ISR for atomic <1 us swap */
+    s_lcd_swap_pending_addr = (uint32_t)dst;
+}
+
+static void camera_start_next_snapshot(void)
+{
+    if (!s_cam_ok) {
         return;
     }
+    s_cam_frame_ready = 0U;
+    if (HAL_DCMIPP_CSI_PIPE_Start(&hcamera_dcmipp, DCMIPP_PIPE1, DCMIPP_VIRTUAL_CHANNEL0,
+                                  (uint32_t)s_cam_fb[0], DCMIPP_MODE_SNAPSHOT) != HAL_OK) {
+        s_cam_err = 1U;
+    }
+}
+
+static void button_poll_toggle_npu(void)
+{
+    uint32_t cur = BSP_PB_GetState(BUTTON_USER1);
+    uint32_t now = HAL_GetTick();
+    if (cur != s_btn_prev && (now - s_btn_last_tick) > 200U) {
+        s_btn_last_tick = now;
+        if (cur == GPIO_PIN_SET) {
+            s_npu_enabled ^= 1U;
+            if (!s_npu_enabled) {
+                s_last_n_dets = 0;
+                TRACE_LOG("[RTDETR][BTN] NPU processing PAUSED (display-only)\r\n");
+            } else {
+                TRACE_LOG("[RTDETR][BTN] NPU processing RESUMED\r\n");
+            }
+        }
+    }
+    s_btn_prev = cur;
+}
+
+void App_RTDETR_Camera_Run(void)
+{
+    button_poll_toggle_npu();
+    if (!s_cam_ok) {
+        iwdg_kick();
+        HAL_Delay(10);
+        return;
+    }
+
+    BSP_CAMERA_BackgroundProcess();
+
+    uint32_t now = HAL_GetTick();
+    if (s_cam_err ||
+        hcamera_dcmipp.PipeState[1] == HAL_DCMIPP_PIPE_STATE_ERROR ||
+        (now - s_last_cam_tick) > 600U) {
+        uint32_t err_code = hcamera_dcmipp.ErrorCode;
+        s_cam_err = 0U;
+        s_cam_frame_ready = 0U;
+        BSP_CAMERA_Stop(0);
+        hcamera_dcmipp.ErrorCode = HAL_DCMIPP_ERROR_NONE;
+        if (HAL_DCMIPP_CSI_PIPE_Start(&hcamera_dcmipp, DCMIPP_PIPE1, DCMIPP_VIRTUAL_CHANNEL0,
+                                      (uint32_t)s_cam_fb[0], DCMIPP_MODE_SNAPSHOT) == HAL_OK) {
+            s_last_cam_tick = HAL_GetTick();
+#if RTDETR_TRACE
+            char rbuf[80];
+            snprintf(rbuf, sizeof(rbuf), "[RTDETR][REC] Camera pipe restarted (err=0x%lX)\r\n",
+                     (unsigned long)err_code);
+            uart_log(rbuf);
+#else
+            (void)err_code;
+#endif
+        }
+        iwdg_kick();
+        HAL_Delay(5);
+        return;
+    }
+
+    /* Wait for snapshot completion while DMA2D and NPU are idle (zero PSRAM contention) */
+    if (!s_cam_frame_ready) {
+        iwdg_kick();
+        HAL_Delay(2);
+        return;
+    }
+
+    /* Snapshot is complete and DCMIPP Pipe1 is stopped: safe to read s_cam_fb[0] */
+    s_cam_frame_ready = 0U;
+    s_cam_frame_seq++;
+    s_last_cam_tick = HAL_GetTick();
+    SCB_InvalidateDCache_by_Addr((uint32_t *)s_cam_fb[0], sizeof(s_cam_fb[0]));
+
+    /* Display live frame immediately via DMA2D + VBLANK-synced LTDC double buffer */
+    render_lcd_with_overlay(s_cam_fb[0], s_last_dets, s_last_n_dets);
+
+    if (!s_npu_ok || !s_npu_enabled || RTDETR_DISPLAY_ONLY ||
+        (s_cam_frame_seq - s_last_npu_seq) < RTDETR_NPU_DECIMATE) {
+        camera_start_next_snapshot();
+        iwdg_kick();
+        return;
+    }
+    s_last_npu_seq = s_cam_frame_seq;
 
     uint32_t t0 = HAL_GetTick();
 
     /* 1. Preprocess 800x480 RGB565 -> 256x256 INT8 NCHW NPU input */
-    preprocess_cam_to_npu_s8(s_cam_fb, (int8_t *)s_in_ptrs[0]);
+    preprocess_cam_to_npu_s8(s_cam_fb[0], (int8_t *)s_in_ptrs[0]);
     SCB_CleanDCache_by_Addr((uint32_t *)s_in_ptrs[0], STAI_RTDETR_N6_IN_1_SIZE_BYTES);
 
-    /* 2. Execute Neural-ART NPU inference via ASYNC epoch-stepping */
+    /* 2. Execute Neural-ART NPU inference while DCMIPP is stopped (zero camera overrun) */
     iwdg_kick();
     stai_ext_rtdetr_n6_new_inference(s_net);
     stai_return_code rc = stai_rtdetr_n6_run(s_net, STAI_MODE_ASYNC);
@@ -664,10 +913,13 @@ void App_RTDETR_Camera_Run(void)
     uint32_t dt_ms = HAL_GetTick() - t0;
 
     if (rc != STAI_SUCCESS) {
+#if RTDETR_TRACE
         char ebuf[64];
         snprintf(ebuf, sizeof(ebuf), "[RTDETR][ERR] stai_rtdetr_n6_run failed rc=%d!\r\n", (int)rc);
         uart_log(ebuf);
-        HAL_Delay(100);
+#endif
+        camera_start_next_snapshot();
+        HAL_Delay(50);
         return;
     }
 
@@ -678,32 +930,17 @@ void App_RTDETR_Camera_Run(void)
     }
 
     /* 4. Decode boxes + shape masks + PCA grasp angle + metric depth -> 3D Robot Base XYZ */
-    rtdetr_det3d_t dets[RTDETR_MAX_DETS];
-    int n_dets = decode_rtdetr_outputs(dets, RTDETR_MAX_DETS, 0.35f);
+    s_last_n_dets = decode_rtdetr_outputs(s_last_dets, RTDETR_MAX_DETS, 0.35f);
+    const rtdetr_det3d_t *dets = s_last_dets;
+    int n_dets = s_last_n_dets;
 
-    /* 5. Stage camera frame via DMA2D & overlay detections + grasp axis + depth map inset */
-    dma2d_copy_fb(s_cam_fb, s_lcd_fb);
-    for (int i = 0; i < n_dets; i++) {
-        const rtdetr_det3d_t *d = &dets[i];
-        int x1 = (int)((d->cx_n - 0.5f * d->w_n) * RTDETR_DISP_W);
-        int y1 = (int)((d->cy_n - 0.5f * d->h_n) * RTDETR_DISP_H);
-        int x2 = (int)((d->cx_n + 0.5f * d->w_n) * RTDETR_DISP_W);
-        int y2 = (int)((d->cy_n + 0.5f * d->h_n) * RTDETR_DISP_H);
-        lcd_draw_rect(x1, y1, x2, y2, 0x07E0); /* Green box */
+    /* 5. Update LCD overlay with fresh detections */
+    render_lcd_with_overlay(s_cam_fb[0], dets, n_dets);
 
-        /* Draw red principal grasp axis through exact shape centroid */
-        int sx = (int)(d->centroid_x * RTDETR_DISP_W);
-        int sy = (int)(d->centroid_y * RTDETR_DISP_H);
-        float ang = d->grasp_angle_deg * (3.14159265f / 180.0f);
-        int dx = (int)(cosf(ang) * 28.0f);
-        int dy = (int)(sinf(ang) * 28.0f);
-        lcd_draw_line(sx - dx, sy - dy, sx + dx, sy + dy, 0xF800); /* Red grasp axis */
-    }
-    draw_depth_inset_on_lcd();
+    /* 6. Trigger next camera snapshot only after DMA2D and NPU are done */
+    camera_start_next_snapshot();
 
-    SCB_CleanDCache_by_Addr((uint32_t *)s_lcd_fb, sizeof(s_lcd_fb));
-    BSP_LCD_Reload(0, BSP_LCD_RELOAD_VERTICAL_BLANKING);
-
+#if RTDETR_TRACE
     /* 6. Stream compact 3D robot arm JSON packet over UART1 (115200 baud) */
     char buf[256];
     snprintf(buf, sizeof(buf), "{\"frame\":%lu,\"ms\":%lu,\"n\":%d,\"dets\":[",
@@ -743,5 +980,9 @@ void App_RTDETR_Camera_Run(void)
     }
 #else
     uart_log("]}\r\n");
+#endif
+#else
+    (void)dt_ms;
+    s_frame_counter++;
 #endif
 }

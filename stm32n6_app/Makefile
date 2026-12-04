@@ -293,7 +293,7 @@ STAI_LIB  = $(STAI_RT)/Lib/GCC/ARMCortexM55/NetworkRuntime1200_CM55_GCC.a
 
 # ── Compiler flags ─────────────────────────────────────────────────────────
 CFLAGS  = $(MCU) $(DEFS) $(INCLUDES) -mcmse
-CFLAGS += -O2 -Wall -ffunction-sections -fdata-sections -std=c11
+CFLAGS += -O3 -Wall -ffunction-sections -fdata-sections -std=c11
 CFLAGS += -MMD -MP
 CFLAGS += -DLL_ATON_PLATFORM=9 -DLL_ATON_OSAL=1 -DLL_ATON_SW_FALLBACK=1
 CFLAGS += -D"__HAL_RCC_PWR_CLK_ENABLE()=LL_AHB4_GRP1_EnableClock(LL_AHB4_GRP1_PERIPH_PWR)"
