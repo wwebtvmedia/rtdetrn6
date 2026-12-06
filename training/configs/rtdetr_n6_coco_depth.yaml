@@ -79,5 +79,5 @@ robot_camera:
 export:
   opset: 13
   calib_samples: 128
-  stedgeai_bin: /home/pc/opt/ST/STEdgeAI/4.0/Utilities/linux/stedgeai
+  stedgeai_bin: /home/pc/opt/ST/STEdgeAI_4.1/4.1/Utilities/linux/stedgeai
   neural_art_profile: allmems--O3@profiles/neural_art_gen_npu.json

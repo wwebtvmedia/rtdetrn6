@@ -5,7 +5,7 @@ Compile NPU and SW models via ST Edge AI 4.0.
 import os, sys, subprocess, shutil
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-STEDGEAI = "/home/pc/opt/ST/STEdgeAI/4.0/Utilities/linux/stedgeai"
+STEDGEAI = "/home/pc/opt/ST/STEdgeAI_4.1/4.1/Utilities/linux/stedgeai"
 ONNX_DIR = os.path.join(PROJECT_ROOT, "enhanced_label_sb", "onnx")
 MPOOL_TEMPLATE = os.path.join(PROJECT_ROOT, "profiles", "stm32n6_gen_npu.mpool")
 NPU_PROF_DIR = os.path.join(PROJECT_ROOT, "build", "npu_profiles")

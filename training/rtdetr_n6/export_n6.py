@@ -227,7 +227,7 @@ def main() -> None:
     stai_out = None
     if args.compile_stedgeai:
         ecfg = cfg.get("export", {})
-        stedgeai_bin = ecfg.get("stedgeai_bin", "/home/pc/opt/ST/STEdgeAI/4.0/Utilities/linux/stedgeai")
+        stedgeai_bin = ecfg.get("stedgeai_bin", "/home/pc/opt/ST/STEdgeAI_4.1/4.1/Utilities/linux/stedgeai")
         prof_default = f"allmems--O3@{repo_root / 'profiles' / 'neural_art_gen_npu.json'}"
         stai_out = compile_with_stedgeai(int8_path, stedgeai_bin, prof_default, out_dir, net_name="rtdetr_n6")
 

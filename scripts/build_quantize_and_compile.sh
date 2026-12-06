@@ -22,7 +22,7 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 PROJECT_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 source "$SCRIPT_DIR/stm32n6_config.sh"
 
-STEDGEAI="/home/pc/opt/ST/STEdgeAI/4.0/Utilities/linux/stedgeai"
+STEDGEAI="/home/pc/opt/ST/STEdgeAI_4.1/4.1/Utilities/linux/stedgeai"
 TOOLCHAIN_DIR="/home/pc/sby/demoicair/tools/arm-gnu-toolchain-15.2.rel1-x86_64-arm-none-eabi"
 ONNX_DIR="$PROJECT_ROOT/enhanced_label_sb/onnx"
 APP_DRIFT_DIR="$APP_DIR/App/drift"

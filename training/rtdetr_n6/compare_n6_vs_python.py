@@ -165,7 +165,7 @@ def main() -> None:
 
     # 3. Compile with ST Edge AI 4.0 for STM32N6 Neural-ART NPU
     print("\n=== [3/4] Compiling Static INT8 QDQ ONNX with ST Edge AI 4.0 (STM32N6 Neural-ART NPU) ===")
-    stedgeai_bin = cfg.get("export", {}).get("stedgeai_bin", "/home/pc/opt/ST/STEdgeAI/4.0/Utilities/linux/stedgeai")
+    stedgeai_bin = cfg.get("export", {}).get("stedgeai_bin", "/home/pc/opt/ST/STEdgeAI_4.1/4.1/Utilities/linux/stedgeai")
     prof_arg = f"allmems--O3@{REPO_ROOT / 'profiles' / 'neural_art_gen_npu.json'}"
     stai_out = compile_with_stedgeai(int8_onnx, stedgeai_bin, prof_arg, out_dir, net_name="rtdetr_n6")
 
