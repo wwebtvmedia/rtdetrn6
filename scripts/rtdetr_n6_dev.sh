@@ -4,8 +4,9 @@
 #
 # Usage:
 #   ./scripts/rtdetr_n6_dev.sh compile              Build & sign rtdetr_n6_cam_trusted.bin
-#   ./scripts/rtdetr_n6_dev.sh deploy [--all]       Flash app @ 0x70100000 (requires BOOT1=1 + NRST)
-#                                                   (--all also flashes FSBL + NPU weights)
+#   ./scripts/rtdetr_n6_dev.sh deploy [--all|--app-only]
+#                                                   Flash NPU weights @ 0x71000000 + app @ 0x70100000
+#                                                   (--all also flashes FSBL; --app-only skips weights)
 #   ./scripts/rtdetr_n6_dev.sh debug [uart [secs]]  Reset & capture UART (default 10s)
 #   ./scripts/rtdetr_n6_dev.sh debug regs           Hot-plug SWD & decode fault/PC via rtdetr_n6_cam.elf
 #   ./scripts/rtdetr_n6_dev.sh debug reset          Pulse hardware reset
@@ -38,7 +39,7 @@ flash_chunked_ur() {
 
     local tmp_dir
     tmp_dir=$(mktemp -d)
-    trap 'rm -rf "$tmp_dir"' RETURN
+    trap "rm -rf '$tmp_dir'; trap - RETURN" RETURN
 
     local offset=0
     local chunk_num=0
@@ -72,11 +73,26 @@ cmd_compile() {
 }
 
 cmd_deploy() {
-    local flash_all=0
-    [ "${1:-}" = "--all" ] && flash_all=1
+    local flash_fsbl=0
+    local flash_weights=1
+    case "${1:-}" in
+        --all)
+            flash_fsbl=1
+            ;;
+        --app-only)
+            flash_weights=0
+            ;;
+        "")
+            ;;
+        *)
+            echo_error "Unknown deploy option: $1 (expected --all or --app-only)"
+            ;;
+    esac
 
-    if [ "$flash_all" -eq 1 ]; then
+    if [ "$flash_fsbl" -eq 1 ]; then
         flash_chunked_ur "$FSBL_BIN" "$ADDR_FSBL" "FSBL"
+    fi
+    if [ "$flash_weights" -eq 1 ]; then
         flash_chunked_ur "$WEIGHTS_BIN" "$ADDR_WEIGHTS" "NPU Weights"
     fi
     flash_chunked_ur "$APP_BIN" "$ADDR_APP" "RT-DETR Camera App"

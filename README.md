@@ -412,8 +412,9 @@ Unified one-command deployment scripts:
 BOARD_REV=CR5 ENABLE_CONVEYOR=1 ./scripts/rtdetr_n6_dev.sh compile
 
 # 3. Deploy to flash: set BOOT1 = 1 (SW1 Pin 2 ON), press black NRST, then run:
-./scripts/rtdetr_n6_dev.sh deploy         # App only (@ 0x70100000)
-./scripts/rtdetr_n6_dev.sh deploy --all   # Full flash: FSBL + NPU Weights + App
+./scripts/rtdetr_n6_dev.sh deploy              # NPU Weights (@ 0x71000000) + App (@ 0x70100000)
+./scripts/rtdetr_n6_dev.sh deploy --all        # Full flash: FSBL + NPU Weights + App
+./scripts/rtdetr_n6_dev.sh deploy --app-only   # App only (@ 0x70100000)
 
 # 4. Verify flash headers (FSBL, App magic STM2, Reset vector, Weights)
 ./scripts/n6_check_flash.sh
