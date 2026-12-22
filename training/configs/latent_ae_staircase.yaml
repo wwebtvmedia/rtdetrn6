@@ -1,0 +1,50 @@
+# Unconstrained Latent Auto-Encoder Transformer — 3-Pass Staircase Config (Vast.ai GPU)
+model:
+  variant: small          # nano | small | base
+  img_size: 256
+  max_frames: 16
+  num_layers: 6           # Transformer Encoder layers
+  dec_layers: 4           # Transformer Decoder layers
+  num_heads: 8
+  dropout: 0.1
+  num_keypoints: 6        # L/R shoulder, L/R elbow, L/R wrist
+  num_gestures: 4         # idle, left_arm, right_arm, both_arms
+  num_det_queries: 16     # Learned object queries for automatic detection
+  num_det_classes: 3      # sphere, box, cylinder (+ background)
+  max_depth_m: 10.0
+
+loss:
+  w_mae: 1.0
+  w_depth: 0.5
+  w_depth_nll: 0.25
+  w_motion: 0.5
+  w_kp_coord: 2.0
+  w_kp_hm: 1.0
+  w_gesture: 1.0
+  w_count: 0.5
+  w_det_cls: 1.5
+  w_det_box: 5.0
+  w_det_giou: 2.0
+  w_det_depth: 1.0
+  w_det_occ: 1.0
+  motion_alpha: 4.0
+
+pass1_mae:
+  epochs: 40
+  lr: 3.0e-4
+  mask_ratio: 0.60
+  tube_mask_prob: 0.50
+  ema_momentum: 0.996
+
+pass2_rollout:
+  epochs: 20
+  lr: 1.0e-4
+  window_size: 4
+  drop_memory_prob: 0.15
+  mem_noise_std: 0.02
+
+pass3_finetune:
+  epochs: 30
+  head_lr: 3.0e-4
+  mem_lr_scale: 0.10
+  freeze_memory: false
